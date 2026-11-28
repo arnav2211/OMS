@@ -5,7 +5,8 @@ import api from "@/lib/api";
 import { compressImage } from "@/lib/compressImage";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
-import { Upload, Camera, X, ScanBarcode, Loader2, Crop, Check } from "lucide-react";
+import { Upload, Camera, X, ScanBarcode, Loader2, Crop, Check, RotateCw, RotateCcw } from "lucide-react";
+import { rotateImageFile } from "@/lib/rotateImage";
 
 function getCroppedBlob(imgEl, crop) {
   return new Promise((resolve) => {
@@ -29,6 +30,8 @@ export function SlipScanner({ onBarcodeDetected, slipImages, onSlipImagesChange 
   const [crop, setCrop] = useState(undefined);
   const [originalFile, setOriginalFile] = useState(null);
   const cropImgRef = useRef(null);
+  const [orientBusy, setOrientBusy] = useState(false);   // checking which way up the slip is
+  const [rotatingIdx, setRotatingIdx] = useState(-1);
 
   const fileInputRef = useRef(null);
   const cameraInputRef = useRef(null);
@@ -82,13 +85,53 @@ export function SlipScanner({ onBarcodeDetected, slipImages, onSlipImagesChange 
   };
 
   // --- File / Camera selection → open crop ---
+  const showFile = (file) => {
+    setOriginalFile(file);
+    setCropSrc((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(file); });
+    setCrop(undefined);
+  };
+
+  // Auto-rotate: the slip's barcode tells which way up it is; turn it upright before cropping.
+  const autoOrient = async (file) => {
+    setOrientBusy(true);
+    try {
+      const small = await compressImage(file);
+      const fd = new FormData();
+      fd.append("file", small);
+      const res = await api.post("/slip-orientation", fd, { headers: { "Content-Type": "multipart/form-data" } });
+      const deg = res.data?.rotate || 0;
+      if (deg) {
+        showFile(await rotateImageFile(file, deg));
+        toast.success(`Slip auto-rotated ${deg === 180 ? "180°" : deg === 90 ? "90° right" : "90° left"} - use the rotate buttons if it is still wrong`);
+      }
+    } catch { /* keep it as it is; the rotate buttons are there */ }
+    finally { setOrientBusy(false); }
+  };
+
   const handleFileSelect = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setOriginalFile(file);
-    setCropSrc(URL.createObjectURL(file));
-    setCrop(undefined);
+    showFile(file);
     e.target.value = "";
+    autoOrient(file);
+  };
+
+  const rotateBy = async (deg) => {
+    if (!originalFile) return;
+    setOrientBusy(true);
+    try { showFile(await rotateImageFile(originalFile, deg)); }
+    catch { toast.error("Could not rotate"); }
+    finally { setOrientBusy(false); }
+  };
+
+  // Rotate a slip that is already uploaded (saved as a new image on the server).
+  const rotateUploaded = async (idx) => {
+    setRotatingIdx(idx);
+    try {
+      const res = await api.post("/uploads/rotate", { url: slipImages[idx], degrees: 90 });
+      onSlipImagesChange(slipImages.map((u, i) => (i === idx ? res.data.url : u)));
+    } catch (err) { toast.error(err.response?.data?.detail || "Could not rotate"); }
+    finally { setRotatingIdx(-1); }
   };
 
   // --- Crop confirm ---
@@ -157,7 +200,18 @@ export function SlipScanner({ onBarcodeDetected, slipImages, onSlipImagesChange 
   if (cropSrc) {
     return (
       <div className="space-y-3" data-testid="slip-crop-ui">
-        <p className="text-sm font-medium">Crop the slip image (optional)</p>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <p className="text-sm font-medium">Crop the slip image (optional)</p>
+          <div className="flex items-center gap-1">
+            {orientBusy && <span className="text-xs text-muted-foreground flex items-center gap-1"><Loader2 className="w-3 h-3 animate-spin" /> Straightening...</span>}
+            <Button type="button" variant="outline" size="sm" onClick={() => rotateBy(270)} disabled={orientBusy || uploading} data-testid="slip-rotate-left">
+              <RotateCcw className="w-4 h-4 mr-1" /> Left
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => rotateBy(90)} disabled={orientBusy || uploading} data-testid="slip-rotate-right">
+              <RotateCw className="w-4 h-4 mr-1" /> Right
+            </Button>
+          </div>
+        </div>
         <div className="rounded-lg border overflow-hidden bg-black/5">
           <ReactCrop crop={crop} onChange={(c) => setCrop(c)} keepSelection>
             <img
@@ -170,7 +224,7 @@ export function SlipScanner({ onBarcodeDetected, slipImages, onSlipImagesChange 
           </ReactCrop>
         </div>
         <div className="flex gap-2">
-          <Button type="button" size="sm" onClick={handleCropConfirm} disabled={uploading} data-testid="crop-confirm-btn">
+          <Button type="button" size="sm" onClick={handleCropConfirm} disabled={uploading || orientBusy} data-testid="crop-confirm-btn">
             {uploading ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Check className="w-4 h-4 mr-1" />}
             {crop && crop.width > 0 ? "Crop & Upload" : "Upload Without Crop"}
           </Button>
@@ -227,6 +281,11 @@ export function SlipScanner({ onBarcodeDetected, slipImages, onSlipImagesChange 
               <img src={`${backendUrl}${url}`} alt={`Slip ${i + 1}`} className="w-full h-full object-cover" />
               <button type="button" className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity" onClick={() => removeSlip(i)}>
                 <X className="w-4 h-4 text-white" />
+              </button>
+              <button type="button" title="Rotate right" onClick={() => rotateUploaded(i)} disabled={rotatingIdx === i}
+                className="absolute bottom-0.5 right-0.5 z-10 w-6 h-6 rounded-full bg-white/90 shadow flex items-center justify-center"
+                data-testid={`slip-thumb-rotate-${i}`}>
+                {rotatingIdx === i ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCw className="w-3.5 h-3.5 text-black" />}
               </button>
             </div>
           ))}

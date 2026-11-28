@@ -766,7 +766,7 @@ MEDIA_ALLOWED_PREFIXES = (
 # ...plus a read-only view of all orders (as admin sees them), and dispatching.
 MEDIA_READ_PREFIXES = ("/api/orders", "/api/settings", "/api/packaging-staff", "/api/work/packed-by",
                        "/api/courier-options", "/api/dtdc/track/")
-MEDIA_WRITE_RE = re.compile(r"^/api/(orders/[^/]+/dispatch|upload|scan-barcode)$")
+MEDIA_WRITE_RE = re.compile(r"^/api/(orders/[^/]+/dispatch|upload|scan-barcode|slip-orientation|uploads/rotate)$")
 
 
 def _media_may(method: str, path: str) -> bool:
@@ -4919,6 +4919,68 @@ async def upload_file(file: UploadFile = File(...), user=Depends(get_current_use
         content = await file.read()
         await f.write(content)
     return {"url": f"/api/uploads/{filename}", "filename": filename}
+
+# zbar reports which way a barcode faces; the clockwise turn that makes the slip upright.
+_SLIP_TURN = {"UP": 0, "LEFT": 90, "DOWN": 180, "RIGHT": 270}
+
+
+def _slip_turn(img) -> tuple:
+    """(clockwise degrees to make it upright, found) from the biggest barcode on the slip."""
+    from pyzbar.pyzbar import decode as pyzbar_decode
+    from PIL import ImageOps
+    g = ImageOps.exif_transpose(img).convert("L")
+    tries = [g]
+    if max(g.size) > 1800:
+        tries.append(g.resize((g.width // 2, g.height // 2)))
+    tries.append(ImageOps.autocontrast(g))
+    for t in tries:
+        codes = [d for d in pyzbar_decode(t) if getattr(d, "orientation", None) in _SLIP_TURN]
+        if codes:
+            big = max(codes, key=lambda d: d.rect.width * d.rect.height)
+            return _SLIP_TURN[big.orientation], True
+    return 0, False
+
+
+@api_router.post("/slip-orientation")
+async def slip_orientation(file: UploadFile = File(...), user=Depends(get_current_user)):
+    """How far to turn a dispatch slip photo (clockwise) so it reads upright. Uses the slip's barcode."""
+    from PIL import Image
+    try:
+        img = Image.open(io.BytesIO(await file.read()))
+        deg, found = await asyncio.to_thread(_slip_turn, img)
+        return {"rotate": deg, "found": found}
+    except Exception as e:
+        logging.warning(f"slip orientation: {e}")
+        return {"rotate": 0, "found": False}
+
+
+class RotateUploadRequest(BaseModel):
+    url: str
+    degrees: int = 90           # clockwise
+
+
+@api_router.post("/uploads/rotate")
+async def rotate_upload(req: RotateUploadRequest, user=Depends(get_current_user)):
+    """Turn an uploaded image clockwise; saved as a new file (the old one is left alone)."""
+    from PIL import Image, ImageOps
+    name = (req.url or "").rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+\.(jpg|jpeg|png|webp)", name or "", re.I):
+        raise HTTPException(status_code=400, detail="Not an uploaded image")
+    src = UPLOAD_DIR / name
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Image not found")
+    deg = int(req.degrees or 0) % 360
+    if deg not in (90, 180, 270):
+        raise HTTPException(status_code=400, detail="degrees must be 90, 180 or 270")
+
+    def work():
+        im = ImageOps.exif_transpose(Image.open(src)).convert("RGB").rotate(-deg, expand=True)
+        out = f"{uuid.uuid4()}.jpg"
+        im.save(UPLOAD_DIR / out, "JPEG", quality=90)
+        return out
+    out = await asyncio.to_thread(work)
+    return {"url": f"/api/uploads/{out}"}
+
 
 @api_router.post("/scan-barcode")
 async def scan_barcode(file: UploadFile = File(...), user=Depends(get_current_user)):
