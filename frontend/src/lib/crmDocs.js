@@ -46,6 +46,11 @@ export function openBlob(blob, downloadName) {
 
 export const KIND_ORDER = ["coa", "gcms", "tds", "msds", "ifra", "spec", "other"];
 export const KIND_COLORS = {
-  coa: "bg-[#002FA7] text-white", gcms: "bg-[#7C3AED] text-white", tds: "bg-[#0F766E] text-white",
-  msds: "bg-[#B45309] text-white", ifra: "bg-[#BE185D] text-white", spec: "bg-gray-700 text-white", other: "bg-muted text-foreground",
+  coa: "bg-primary/15 text-primary",
+  gcms: "bg-violet-100 text-violet-800 dark:bg-violet-900/40 dark:text-violet-200",
+  tds: "bg-teal-100 text-teal-800 dark:bg-teal-900/40 dark:text-teal-200",
+  msds: "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200",
+  ifra: "bg-pink-100 text-pink-800 dark:bg-pink-900/40 dark:text-pink-200",
+  spec: "bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-100",
+  other: "bg-muted text-foreground",
 };

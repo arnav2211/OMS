@@ -43,7 +43,7 @@ const SR_COL = /^(s\.?\s*no\.?|sr\.?\s*no\.?|sl\.?\s*no\.?|no\.?|#)$/i;
 // the column that holds parameter names (skips a "Sr. No." column)
 const paramCol = (s) => (s.columns.length > 2 && SR_COL.test(String(s.columns[0] || "").trim()) ? 1 : 0);
 
-const inp = "w-full border border-input px-2 py-1.5 text-sm outline-none focus:border-[#002FA7]";
+const inp = "w-full rounded-md border border-input bg-background text-foreground placeholder:text-muted-foreground px-2 py-1.5 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const lbl = "text-[10px] uppercase tracking-widest text-muted-foreground font-bold";
 
 // spelling: replace whole words only (keeps codes like MG/CTS10SEMA intact)
@@ -223,13 +223,13 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
   });
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40 flex items-stretch md:items-center justify-center p-0 md:p-4" data-testid="coa-maker">
+    <div className="fixed inset-0 z-50 bg-black/60 flex items-stretch md:items-center justify-center p-0 md:p-4" data-testid="coa-maker">
       <datalist id="coa-params">{sugg.parameters.map((p) => <option key={p.name} value={p.name} />)}</datalist>
       <datalist id="coa-results">{sugg.results.map((r) => <option key={r} value={r} />)}</datalist>
       <datalist id="coa-oils">{products.map((p) => <option key={p.id} value={p.name} />)}</datalist>
-      <div className="bg-background w-full max-w-6xl h-full md:h-[92vh] flex flex-col shadow-2xl">
+      <div className="bg-background text-foreground w-full max-w-6xl h-full md:h-[92vh] flex flex-col shadow-2xl md:rounded-lg md:border overflow-hidden">
         <div className="px-4 py-3 border-b border-border flex items-center justify-between">
-          <div className="font-black text-lg">{existing ? "Edit COA" : "COA maker"}</div>
+          <div className="text-lg font-semibold">{existing ? "Edit COA" : "COA maker"}</div>
           <button onClick={onClose} className="p-1 text-muted-foreground hover:text-foreground"><X size={18} /></button>
         </div>
         <div className="flex-1 min-h-0 flex flex-col md:flex-row">
@@ -250,7 +250,7 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
             <div>
               <div className="flex items-center justify-between">
                 <div className={lbl}>Details (rows with an empty value are left out)</div>
-                <button onClick={() => set({ info: [...coa.info, { label: "", value: "" }] })} className="text-xs text-[#002FA7] font-bold flex items-center gap-1"><Plus size={12} /> Row</button>
+                <button onClick={() => set({ info: [...coa.info, { label: "", value: "" }] })} className="text-xs text-primary font-bold flex items-center gap-1"><Plus size={12} /> Row</button>
               </div>
               <div className="space-y-1 mt-1">
                 {coa.info.map((r, i) => (
@@ -263,14 +263,14 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
                     )}
                     <button onClick={() => set({ info: move(coa.info, i, -1) })} className="p-1 text-muted-foreground hover:text-foreground"><ArrowUp size={14} /></button>
                     <button onClick={() => set({ info: move(coa.info, i, 1) })} className="p-1 text-muted-foreground hover:text-foreground"><ArrowDown size={14} /></button>
-                    <button onClick={() => set({ info: coa.info.filter((_, k) => k !== i) })} className="p-1 text-muted-foreground hover:text-[#E60000]"><Trash2 size={14} /></button>
+                    <button onClick={() => set({ info: coa.info.filter((_, k) => k !== i) })} className="p-1 text-muted-foreground hover:text-destructive"><Trash2 size={14} /></button>
                   </div>
                 ))}
               </div>
             </div>
 
             {/* Batch no. */}
-            <div className="border border-border p-3 space-y-2">
+            <div className="border rounded-lg p-3 space-y-2">
               <div className={lbl}>Batch no.</div>
               <div className="flex flex-wrap gap-4 text-sm">
                 <label className="flex items-center gap-1"><input type="radio" checked={coa.batch_mode === "auto"} onChange={() => set({ batch_mode: "auto" })} /> Auto (changes on the 10th with the date)</label>
@@ -281,7 +281,7 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
                   <div><div className={lbl}>Oil code</div>
                     <input className={`${inp} w-28 uppercase`} maxLength={6} value={coa.batch_code || ""} onChange={(e) => set({ batch_code: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "") })} placeholder="LEM" />
                   </div>
-                  <button type="button" onClick={suggestCode} className="text-xs text-[#002FA7] font-bold pb-2">Suggest</button>
+                  <button type="button" onClick={suggestCode} className="text-xs text-primary font-bold pb-2">Suggest</button>
                   <div className="text-sm pb-1.5">This month: <b className="font-mono">{batchPreview || "-"}</b></div>
                   <div className="text-[11px] text-muted-foreground w-full">Pattern: MG/CTS + mfg. month + oil code + / + financial year (Apr-Mar). Locked dates keep the locked month.</div>
                 </div>
@@ -289,7 +289,7 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
             </div>
 
             {/* Dates */}
-            <div className="border border-border p-3 space-y-2">
+            <div className="border rounded-lg p-3 space-y-2">
               <div className={lbl}>Dates</div>
               <div className="flex flex-wrap gap-4 text-sm">
                 <label className="flex items-center gap-1"><input type="radio" checked={coa.date_mode !== "locked"} onChange={() => set({ date_mode: "auto" })} /> Change every month (auto)</label>
@@ -318,11 +318,11 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
 
             {/* Tables */}
             {coa.sections.map((s, si) => (
-              <div key={si} className="border border-border p-3 space-y-2">
+              <div key={si} className="border rounded-lg p-3 space-y-2">
                 <div className="flex gap-2 items-center">
                   <input className={`${inp} font-bold${warn(["sections", si, "title"])}`} value={s.title} onChange={(e) => setSec(si, { title: e.target.value })} placeholder="Table heading (optional)" />
-                  <button onClick={() => addCol(si)} className="text-xs text-[#002FA7] font-bold whitespace-nowrap flex items-center gap-1"><Plus size={12} /> Column</button>
-                  <button onClick={() => set({ sections: coa.sections.filter((_, k) => k !== si) })} className="p-1 text-muted-foreground hover:text-[#E60000]" title="Remove table"><Trash2 size={14} /></button>
+                  <button onClick={() => addCol(si)} className="text-xs text-primary font-bold whitespace-nowrap flex items-center gap-1"><Plus size={12} /> Column</button>
+                  <button onClick={() => set({ sections: coa.sections.filter((_, k) => k !== si) })} className="p-1 text-muted-foreground hover:text-destructive" title="Remove table"><Trash2 size={14} /></button>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-sm">
@@ -332,7 +332,7 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
                           <th key={ci} className="p-0.5">
                             <div className="flex">
                               <input className={`${inp} font-bold bg-muted${warn(["sections", si, "columns", ci])}`} value={c} onChange={(e) => setCol(si, ci, e.target.value)} />
-                              {s.columns.length > 2 && <button onClick={() => delCol(si, ci)} className="px-1 text-muted-foreground hover:text-[#E60000]"><X size={12} /></button>}
+                              {s.columns.length > 2 && <button onClick={() => delCol(si, ci)} className="px-1 text-muted-foreground hover:text-destructive"><X size={12} /></button>}
                             </div>
                           </th>
                         ))}
@@ -351,14 +351,14 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
                           <td className="whitespace-nowrap">
                             <button onClick={() => setSec(si, { rows: move(s.rows, ri, -1) })} className="p-1 text-muted-foreground hover:text-foreground"><ArrowUp size={12} /></button>
                             <button onClick={() => setSec(si, { rows: move(s.rows, ri, 1) })} className="p-1 text-muted-foreground hover:text-foreground"><ArrowDown size={12} /></button>
-                            <button onClick={() => setSec(si, { rows: s.rows.filter((_, k) => k !== ri) })} className="p-1 text-muted-foreground hover:text-[#E60000]"><Trash2 size={12} /></button>
+                            <button onClick={() => setSec(si, { rows: s.rows.filter((_, k) => k !== ri) })} className="p-1 text-muted-foreground hover:text-destructive"><Trash2 size={12} /></button>
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-                <button onClick={() => addRow(si)} className="text-xs text-[#002FA7] font-bold flex items-center gap-1"><Plus size={12} /> Parameter</button>
+                <button onClick={() => addRow(si)} className="text-xs text-primary font-bold flex items-center gap-1"><Plus size={12} /> Parameter</button>
                 {sugg.parameters.length > 0 && (
                   <div className="flex flex-wrap gap-1 items-center">
                     <span className="text-[10px] uppercase tracking-widest text-muted-foreground font-bold mr-1">Quick add:</span>
@@ -367,14 +367,14 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
                       .slice(0, 16)
                       .map((p) => (
                         <button key={p.name} type="button" onClick={() => addRow(si, p.name)}
-                          className="text-[11px] border border-input px-1.5 py-0.5 hover:bg-primary/10 hover:border-[#002FA7]">+ {p.name}</button>
+                          className="text-[11px] rounded border border-input px-1.5 py-0.5 hover:bg-primary/10 hover:border-primary">+ {p.name}</button>
                       ))}
                   </div>
                 )}
               </div>
             ))}
             <button onClick={() => set({ sections: [...coa.sections, { title: "", columns: ["Parameters", "Specification", "Results"], rows: [["", "", ""]] }] })}
-              className="text-xs border border-dashed border-gray-400 px-3 py-2 w-full font-bold text-muted-foreground hover:bg-muted flex items-center justify-center gap-1">
+              className="text-xs border border-dashed border-input rounded-md px-3 py-2 w-full font-bold text-muted-foreground hover:bg-muted flex items-center justify-center gap-1">
               <Plus size={12} /> Add another table (e.g. GC composition)
             </button>
 
@@ -388,14 +388,14 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
               {coa.note_mode === "standard" ? (
                 stdEdit === null ? (
                   <div className="flex items-start gap-2">
-                    <div className="flex-1 bg-muted border border-border px-2 py-1.5 text-sm text-foreground">{sugg.standard_note || "..."}</div>
-                    <button type="button" onClick={() => setStdEdit(sugg.standard_note)} className="text-xs text-[#002FA7] font-bold whitespace-nowrap pt-1.5">Edit standard note</button>
+                    <div className="flex-1 rounded-md bg-muted border px-2 py-1.5 text-sm text-foreground">{sugg.standard_note || "..."}</div>
+                    <button type="button" onClick={() => setStdEdit(sugg.standard_note)} className="text-xs text-primary font-bold whitespace-nowrap pt-1.5">Edit standard note</button>
                   </div>
                 ) : (
                   <div className="space-y-1">
                     <textarea rows={2} className={inp} value={stdEdit} onChange={(e) => setStdEdit(e.target.value)} />
                     <div className="flex items-center gap-2 flex-wrap">
-                      <button type="button" onClick={saveStdNote} className="bg-[#002FA7] text-white text-[11px] font-bold px-2 py-1">Save for all COAs</button>
+                      <button type="button" onClick={saveStdNote} className="rounded-md bg-primary text-primary-foreground text-xs font-medium px-2 py-1">Save for all COAs</button>
                       <button type="button" onClick={() => setStdEdit(null)} className="text-[11px] text-muted-foreground">Cancel</button>
                       <span className="text-[11px] text-muted-foreground">Changes the note on every COA that uses the standard note.</span>
                     </div>
@@ -412,7 +412,7 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
                 <div className={lbl}>Oil (type to search)</div>
                 <input className={inp} list="coa-oils" value={oilName} onChange={(e) => setOilName(e.target.value)}
                   disabled={!!existing} placeholder="e.g. Lavender Oil" data-testid="coa-oil-input" />
-                {!existing && oilName.trim() && !matched && <div className="text-[11px] text-[#B36200] mt-0.5">New oil - it will be added when you save</div>}
+                {!existing && oilName.trim() && !matched && <div className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">New oil - it will be added when you save</div>}
               </div>
               <div>
                 <div className={lbl}>Name in the library</div>
@@ -440,21 +440,21 @@ export default function CoaMaker({ products, productId, existing, duplicateOf, i
           </div>
         </div>
         {spell.length > 0 && (
-          <div className="px-4 py-2 border-t border-amber-300 bg-amber-50 text-xs text-amber-900 flex flex-wrap items-center gap-x-2 gap-y-1" data-testid="coa-spelling">
+          <div className="px-4 py-2 border-t border-amber-300 bg-amber-50 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200 flex flex-wrap items-center gap-x-2 gap-y-1" data-testid="coa-spelling">
             <b>Spelling:</b>
             {[...new Map(spell.map((i) => [i.word + ">" + i.suggestion, i])).values()].map((it) => (
               <button key={it.word + it.suggestion} type="button" onClick={() => spell.filter((x) => x.word === it.word && x.suggestion === it.suggestion).forEach(fixOne)}
-                className="border border-amber-400 bg-background px-1.5 py-0.5 hover:bg-amber-100" title="Fix">
+                className="rounded border border-amber-400 bg-background px-1.5 py-0.5 hover:bg-amber-100 dark:hover:bg-amber-900/40" title="Fix">
                 <s className="opacity-60">{it.word}</s> &rarr; <b>{it.suggestion}</b>
               </button>
             ))}
-            <button type="button" onClick={() => setCoa((c) => fixAllIn(c))} className="ml-auto bg-amber-600 text-white font-bold px-2 py-1">Fix all</button>
+            <button type="button" onClick={() => setCoa((c) => fixAllIn(c))} className="ml-auto rounded bg-amber-600 text-white font-bold px-2 py-1">Fix all</button>
           </div>
         )}
         <div className="px-4 py-3 border-t border-border flex flex-wrap items-center justify-end gap-2">
-          <button onClick={preview} disabled={busy} className="border border-input px-3 py-2 text-xs font-bold uppercase tracking-widest flex items-center gap-1 hover:bg-muted disabled:opacity-50"><Eye size={14} /> Preview</button>
-          <button onClick={downloadOnly} disabled={busy} className="border border-input px-3 py-2 text-xs font-bold uppercase tracking-widest flex items-center gap-1 hover:bg-muted disabled:opacity-50" data-testid="coa-download-only"><Download size={14} /> Download only (don't save)</button>
-          <button onClick={save} disabled={busy} className="bg-[#002FA7] hover:bg-[#002288] text-white px-4 py-2 text-xs font-bold uppercase tracking-widest flex items-center gap-1 disabled:opacity-50" data-testid="coa-save"><Save size={14} /> {existing ? "Save changes" : "Save to library"}</button>
+          <button onClick={preview} disabled={busy} className="rounded-md border border-input bg-background px-3 py-2 text-sm font-medium flex items-center gap-1 hover:bg-muted disabled:opacity-50"><Eye size={14} /> Preview</button>
+          <button onClick={downloadOnly} disabled={busy} className="rounded-md border border-input bg-background px-3 py-2 text-sm font-medium flex items-center gap-1 hover:bg-muted disabled:opacity-50" data-testid="coa-download-only"><Download size={14} /> Download only (don't save)</button>
+          <button onClick={save} disabled={busy} className="rounded-md bg-primary hover:bg-primary/90 text-primary-foreground px-4 py-2 text-sm font-medium flex items-center gap-1 disabled:opacity-50" data-testid="coa-save"><Save size={14} /> {existing ? "Save changes" : "Save to library"}</button>
         </div>
       </div>
     </div>
