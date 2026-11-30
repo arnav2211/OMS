@@ -850,7 +850,10 @@ def _clean_entities(rows) -> list:
         gst = str(r.get("gst_no") or "").upper().strip()
         if gst and not validate_gst(gst):
             raise HTTPException(status_code=400, detail=f"Invalid GSTIN for {name}")
-        out.append({"id": str(r.get("id") or uuid.uuid4()), "name": name[:150], "gst_no": gst})
+        email = str(r.get("email") or "").strip()[:120]
+        if email and not validate_email(email):
+            raise HTTPException(status_code=400, detail=f"Invalid email for {name}")
+        out.append({"id": str(r.get("id") or uuid.uuid4()), "name": name[:150], "gst_no": gst, "email": email})
     return out
 
 
@@ -860,7 +863,7 @@ def _resolve_entity(customer: Optional[dict], entity_id: str) -> Optional[dict]:
         return None
     for e in customer.get("billing_entities") or []:
         if e.get("id") == entity_id:
-            return {"id": e["id"], "name": e.get("name", ""), "gst_no": e.get("gst_no", "")}
+            return {"id": e["id"], "name": e.get("name", ""), "gst_no": e.get("gst_no", ""), "email": e.get("email", "")}
     raise HTTPException(status_code=400, detail="That billing company is no longer on this customer")
 
 
@@ -874,6 +877,7 @@ def _bill_customer(doc: dict, customer: Optional[dict]) -> Optional[dict]:
     c["alias"] = customer.get("name", "")
     c["name"] = be.get("name") or customer.get("name", "")
     c["gst_no"] = be.get("gst_no", "")
+    c["email"] = be.get("email") or ""
     return c
 
 

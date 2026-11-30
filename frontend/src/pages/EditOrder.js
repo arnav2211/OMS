@@ -24,7 +24,7 @@ import {
   CARRIER_RISK_GST_PERCENT, CARRIER_RISK_COURIER,
 } from "@/lib/carrierRisk";
 import SplitPayments, { SPLIT_MODE, SPLIT_LABEL, splitTotal, splitStatus, blankSplitRows } from "@/components/SplitPayments";
-import { BillToSelect } from "@/components/BillingEntities";
+import { BillToSelect, BillingEntitiesEditor, entitiesInvalid } from "@/components/BillingEntities";
 
 const UNITS = ["mL", "L", "g", "Kg", "pcs", ""];
 const SHIPPING_METHODS = [
@@ -433,6 +433,7 @@ export default function EditOrder() {
   const [freeSamples, setFreeSamples] = useState([]);
   const [billingAddress, setBillingAddress] = useState(null);
   const [billingEntityId, setBillingEntityId] = useState("");   // bill to another company of this customer
+  const [custVersion, setCustVersion] = useState(0);              // reload the "Bill to" list after a customer edit
   const [shippingAddress, setShippingAddress] = useState(null);
   const [sameAsBilling, setSameAsBilling] = useState(true);
   const [showAddAddress, setShowAddAddress] = useState(false);
@@ -633,6 +634,7 @@ export default function EditOrder() {
         name: c.name || "", gst_no: c.gst_no || "",
         phone_numbers: c.phone_numbers?.length ? [...c.phone_numbers] : [""],
         email: c.email || "", alias: c.alias || "",
+        billing_entities: c.billing_entities || [],
       });
       setShowEditCustomer(true);
     }).catch(() => toast.error("Failed to load customer"));
@@ -643,7 +645,10 @@ export default function EditOrder() {
     const phones = editCustData.phone_numbers.filter(Boolean);
     if (phones.length === 0) return toast.error("At least one phone number required");
     try {
+      const beErr = entitiesInvalid(editCustData.billing_entities);
+      if (beErr) return toast.error(beErr);
       await api.put(`/customers/${order.customer_id}`, { ...editCustData, phone_numbers: phones });
+      setCustVersion(v => v + 1);
       setShowEditCustomer(false);
       toast.success("Customer updated");
     } catch (err) { toast.error(err.response?.data?.detail || "Failed to update"); }
@@ -850,7 +855,7 @@ export default function EditOrder() {
           <Card>
             <CardHeader className="pb-3"><CardTitle className="text-base">Addresses</CardTitle></CardHeader>
             <CardContent className="space-y-4">
-              <BillToSelect customerId={order.customer_id} value={billingEntityId} onChange={setBillingEntityId} />
+              <BillToSelect customerId={order.customer_id} version={custVersion} value={billingEntityId} onChange={setBillingEntityId} />
               <AddressSelector customerId={order.customer_id} label="Billing Address" selectedAddress={billingAddress}
                 onSelect={a => { setBillingAddress(a); if (sameAsBilling) setShippingAddress(a); }}
                 onAddNew={() => { setAddressTarget("billing"); setEditingAddrId(null); setNewAddr(emptyAddress()); setShowAddAddress(true); }}
@@ -1335,6 +1340,7 @@ export default function EditOrder() {
             ))}
             <div><Label className="text-xs">Email (optional)</Label><Input type="email" value={editCustData.email} onChange={e => setEditCustData({ ...editCustData, email: e.target.value })} data-testid="edit-cust-email" /></div>
             <div><Label className="text-xs">Alias (optional)</Label><Input value={editCustData.alias || ""} onChange={e => setEditCustData({ ...editCustData, alias: e.target.value })} placeholder="Short name / nickname" data-testid="edit-cust-alias" /></div>
+            <BillingEntitiesEditor value={editCustData.billing_entities} onChange={v => setEditCustData({ ...editCustData, billing_entities: v })} />
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowEditCustomer(false)}>Cancel</Button>

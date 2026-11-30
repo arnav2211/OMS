@@ -25,7 +25,7 @@ import {
   CARRIER_RISK_GST_PERCENT, CARRIER_RISK_COURIER,
 } from "@/lib/carrierRisk";
 import SplitPayments, { SPLIT_MODE, SPLIT_LABEL, splitTotal, splitStatus, blankSplitRows } from "@/components/SplitPayments";
-import { BillToSelect } from "@/components/BillingEntities";
+import { BillToSelect, BillingEntitiesEditor, entitiesInvalid } from "@/components/BillingEntities";
 
 const UNITS = ["mL", "L", "g", "Kg", "pcs", ""];
 const SHIPPING_METHODS = [
@@ -458,6 +458,7 @@ export default function CreateOrder() {
       phone_numbers: selectedCustomer.phone_numbers?.length ? [...selectedCustomer.phone_numbers] : [""],
       email: selectedCustomer.email || "",
       alias: selectedCustomer.alias || "",
+      billing_entities: selectedCustomer.billing_entities,
     });
     setShowEditCustomer(true);
   };
@@ -467,6 +468,8 @@ export default function CreateOrder() {
     const phones = editCustData.phone_numbers.filter(Boolean);
     if (phones.length === 0) return toast.error("At least one phone number required");
     try {
+      const beErr = entitiesInvalid(editCustData.billing_entities);
+      if (beErr) return toast.error(beErr);
       const res = await api.put(`/customers/${selectedCustomer.id}`, { ...editCustData, phone_numbers: phones });
       setSelectedCustomer(res.data);
       setCustomers(prev => prev.map(c => c.id === res.data.id ? res.data : c));
@@ -601,7 +604,7 @@ export default function CreateOrder() {
         <Card>
           <CardHeader className="pb-3"><CardTitle className="text-base">Addresses</CardTitle></CardHeader>
           <CardContent className="space-y-4">
-            <BillToSelect customerId={selectedCustomer.id} value={billingEntityId} onChange={setBillingEntityId} />
+            <BillToSelect customerId={selectedCustomer.id} version={JSON.stringify(selectedCustomer.billing_entities || [])} value={billingEntityId} onChange={setBillingEntityId} />
             <AddressSelector customerId={selectedCustomer.id} label="Billing Address" selectedAddress={billingAddress}
               onSelect={(a) => { setBillingAddress(a); if (sameAsBilling) setShippingAddress(a); }}
               onAddNew={() => { setAddressTarget("billing"); setEditingAddrId(null); setNewAddr(emptyAddress()); setShowAddAddress(true); }}
@@ -1161,6 +1164,7 @@ export default function CreateOrder() {
             ))}
             <div><Label className="text-xs">Email (optional)</Label><Input type="email" value={editCustData.email} onChange={e => setEditCustData({ ...editCustData, email: e.target.value })} data-testid="edit-cust-email" /></div>
             <div><Label className="text-xs">Alias (optional)</Label><Input value={editCustData.alias || ""} onChange={e => setEditCustData({ ...editCustData, alias: e.target.value })} placeholder="Short name / nickname" data-testid="edit-cust-alias" /></div>
+            <BillingEntitiesEditor value={editCustData.billing_entities} onChange={v => setEditCustData({ ...editCustData, billing_entities: v })} />
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowEditCustomer(false)}>Cancel</Button>
