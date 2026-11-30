@@ -30,6 +30,7 @@ import TallyFetchDialog from "@/components/TallyFetchDialog";
 import ExtraShipments from "@/components/ExtraShipments";
 import { shareFiles, prefetchFiles } from "@/lib/shareFiles";
 import SplitPayments, { SPLIT_MODE, SPLIT_LABEL, splitTotal, splitStatus, blankSplitRows } from "@/components/SplitPayments";
+import { ItemHistoryButton } from "@/components/ItemHistory";
 
 const STATUS_COLORS = { new: "bg-blue-100 text-blue-800", packaging: "bg-yellow-100 text-yellow-800", packed: "bg-green-100 text-green-800", dispatched: "bg-purple-100 text-purple-800" };
 
@@ -512,6 +513,9 @@ export default function OrderDetail() {
           )}
           {(user?.role === "admin" || user?.role === "telecaller") && (
             <Button variant="outline" size="sm" onClick={() => navigate(`/create-order?duplicate=${id}`)} data-testid="duplicate-order-btn"><Copy className="w-4 h-4 mr-1" /> Duplicate</Button>
+          )}
+          {["admin", "telecaller", "packaging", "accounts", "dispatch"].includes(user?.role) && order.customer_id && (
+            <ItemHistoryButton customerId={order.customer_id} excludeId={order.id} customerName={order.customer_name} label="Past items" />
           )}
           {isAdmin && (
             <Button variant="outline" size="sm" onClick={openEdit} data-testid="edit-order-btn"><Edit className="w-4 h-4 mr-1" /> Edit</Button>

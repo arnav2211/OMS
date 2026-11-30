@@ -14,7 +14,7 @@ import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
-import { Plus, Trash2, MapPin, ArrowLeft, Upload, X, Edit, Lock, ShieldAlert } from "lucide-react";
+import { Plus, Trash2, MapPin, ArrowLeft, Upload, X, Edit, Lock, ShieldAlert, History } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { INDIAN_STATES } from "@/lib/indianStates";
 import CourierSelect from "@/components/CourierSelect";
@@ -25,6 +25,7 @@ import {
 } from "@/lib/carrierRisk";
 import SplitPayments, { SPLIT_MODE, SPLIT_LABEL, splitTotal, splitStatus, blankSplitRows } from "@/components/SplitPayments";
 import { BillToSelect, BillingEntitiesEditor, entitiesInvalid } from "@/components/BillingEntities";
+import { useItemHistory, PastRateHint, ItemHistoryDialog } from "@/components/ItemHistory";
 
 const UNITS = ["mL", "L", "g", "Kg", "pcs", ""];
 const SHIPPING_METHODS = [
@@ -433,6 +434,10 @@ export default function EditOrder() {
   const [freeSamples, setFreeSamples] = useState([]);
   const [billingAddress, setBillingAddress] = useState(null);
   const [billingEntityId, setBillingEntityId] = useState("");   // bill to another company of this customer
+  const [histOpen, setHistOpen] = useState(false);       // past items & rates of this customer
+  const [histQuery, setHistQuery] = useState("");
+  const itemHist = useItemHistory(order?.customer_id, order?.id || "");
+  const openHist = (q = "") => { setHistQuery(q); setHistOpen(true); };
   const [custVersion, setCustVersion] = useState(0);              // reload the "Bill to" list after a customer edit
   const [shippingAddress, setShippingAddress] = useState(null);
   const [sameAsBilling, setSameAsBilling] = useState(true);
@@ -855,6 +860,13 @@ export default function EditOrder() {
           <Card>
             <CardHeader className="pb-3"><CardTitle className="text-base">Addresses</CardTitle></CardHeader>
             <CardContent className="space-y-4">
+
+              <div className="flex justify-end">
+                <Button type="button" variant="outline" size="sm" onClick={() => openHist("")} data-testid="item-history-btn">
+                  <History className="w-4 h-4 mr-1" /> Past items & rates{itemHist.rows.length ? ` (${new Set(itemHist.rows.map(r => r.number)).size} orders/PIs)` : ""}
+                </Button>
+              </div>
+              <ItemHistoryDialog open={histOpen} onOpenChange={setHistOpen} rows={itemHist.rows} loading={itemHist.loading} initialQuery={histQuery} customerName={order.customer_name} />
               <BillToSelect customerId={order.customer_id} version={custVersion} value={billingEntityId} onChange={setBillingEntityId} />
               <AddressSelector customerId={order.customer_id} label="Billing Address" selectedAddress={billingAddress}
                 onSelect={a => { setBillingAddress(a); if (sameAsBilling) setShippingAddress(a); }}
@@ -1011,7 +1023,7 @@ export default function EditOrder() {
                     {items.length > 1 && <Button variant="ghost" size="icon" onClick={() => setItems(p => p.filter((_, i) => i !== idx))}><Trash2 className="w-4 h-4 text-destructive" /></Button>}
                   </div>
                   <div className="grid grid-cols-2 md:grid-cols-6 gap-2">
-                    <div className="col-span-2"><Label className="text-xs">Product Name</Label><ItemNameInput value={item.product_name} onChange={v => updateItem(idx, "product_name", v)} testId={`edit-item-name-${idx}`} /></div>
+                    <div className="col-span-2"><Label className="text-xs">Product Name</Label><ItemNameInput value={item.product_name} onChange={v => updateItem(idx, "product_name", v)} testId={`edit-item-name-${idx}`} /><PastRateHint rows={itemHist.rows} name={item.product_name} onOpen={openHist} /></div>
                     <div><Label className="text-xs">Qty</Label><Input type="number" value={item.qty || ""} onChange={e => updateItem(idx, "qty", +e.target.value)} data-testid={`edit-item-qty-${idx}`} /></div>
                     <div><Label className="text-xs">Unit</Label>
                       <Select value={item.unit} onValueChange={v => updateItem(idx, "unit", v)}>

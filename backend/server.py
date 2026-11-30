@@ -1184,6 +1184,47 @@ async def get_customer_orders(customer_id: str, user=Depends(get_current_user)):
             o.pop("telecaller_id", None)
     return orders
 
+@api_router.get("/customers/{customer_id}/item-history")
+async def customer_item_history(customer_id: str, exclude: str = "", user=Depends(get_current_user)):
+    """Every item this customer has had on an order or PI: when, which document, qty, rate and
+    description - for checking old rates while making a new order / PI. Formulations only for the
+    admin, and for packaging when formulations are switched on for them."""
+    if user["role"] not in ["admin", "telecaller", "packaging", "accounts", "dispatch"]:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    settings = await db.settings.find_one({"_id": "global"}) or {}
+    show_f = user["role"] == "admin" or (user["role"] == "packaging" and settings.get("show_formulation", False))
+    rows = []
+
+    def add(doc, kind, number, item, sample=False):
+        rows.append({
+            "kind": kind, "id": doc.get("id"), "number": number, "date": doc.get("created_at", ""),
+            "status": doc.get("status", ""), "sample": sample,
+            "product_name": (item.get("item_name") if sample else item.get("product_name")) or "",
+            "qty": item.get("qty", 0), "unit": item.get("unit", ""), "rate": item.get("rate", 0),
+            "amount": item.get("amount", 0), "gst_rate": item.get("gst_rate", 0),
+            "description": item.get("description", "") or "",
+            "formulation": (item.get("formulation", "") or "") if show_f else "",
+        })
+
+    async for o in db.orders.find({"customer_id": customer_id, "status": {"$ne": "cancelled"}, "id": {"$ne": exclude}},
+                                  {"_id": 0, "id": 1, "order_number": 1, "created_at": 1, "status": 1, "items": 1,
+                                   "free_samples": 1}).sort("created_at", -1).limit(300):
+        for it in o.get("items") or []:
+            add(o, "order", o.get("order_number", ""), it)
+        for fs in o.get("free_samples") or []:
+            if fs.get("item_name"):
+                add(o, "order", o.get("order_number", ""), fs, sample=True)
+    # PIs that never became an order (a converted PI is already in its order)
+    async for p in db.proforma_invoices.find({"customer_id": customer_id, "id": {"$ne": exclude},
+                                              "converted_order_id": {"$in": ["", None]}},
+                                             {"_id": 0, "id": 1, "pi_number": 1, "created_at": 1, "status": 1, "items": 1}
+                                             ).sort("created_at", -1).limit(200):
+        for it in p.get("items") or []:
+            add(p, "pi", p.get("pi_number", ""), it)
+    rows.sort(key=lambda r: r["date"] or "", reverse=True)
+    return {"rows": rows[:3000], "formulations": show_f}
+
+
 # Address Directory
 @api_router.get("/customers/{customer_id}/addresses")
 async def list_addresses(customer_id: str, user=Depends(get_current_user)):
