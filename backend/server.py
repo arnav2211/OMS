@@ -789,6 +789,9 @@ async def get_current_user(request: Request, credentials: HTTPAuthorizationCrede
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
+    fv = request.scope.get("oms_fv")
+    if fv is not None:
+        fv["role"] = user.get("role")
     if user.get("role") == "field_executive":
         path = request.url.path
         if not any(path.startswith(p) for p in FIELD_EXECUTIVE_ALLOWED_PREFIXES):
@@ -808,6 +811,88 @@ async def get_user_from_token_param(token: str):
         return user
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
+
+# ─── Formulation visibility ───────────────────────────────────────────────
+# Formulations are seen by admin always, and by packaging only while
+# "show formulations" is ticked in settings. Nobody else, anywhere.
+_FV_CACHE = {"at": 0.0, "on": False}
+
+
+async def _packaging_formulas_on() -> bool:
+    now = time.monotonic()
+    if now - _FV_CACHE["at"] > 5:
+        st = await db.settings.find_one({"_id": "global"}, {"_id": 0, "show_formulation": 1}) or {}
+        _FV_CACHE.update(at=now, on=bool(st.get("show_formulation")))
+    return _FV_CACHE["on"]
+
+
+async def _role_sees_formulation(role) -> bool:
+    return role == "admin" or (role == "packaging" and await _packaging_formulas_on())
+
+
+async def _sees_formulation(user) -> bool:
+    return await _role_sees_formulation((user or {}).get("role"))
+
+
+def _strip_formulations(obj):
+    """Remove every "formulation" value, at any depth."""
+    if isinstance(obj, dict):
+        obj.pop("formulation", None)
+        for v in obj.values():
+            _strip_formulations(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            _strip_formulations(v)
+    return obj
+
+
+class FormulationGuard:
+    """Last line of defence: any JSON answer going to someone who may not see
+    formulations has them removed, whatever endpoint produced it."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or not scope.get("path", "").startswith("/api"):
+            return await self.app(scope, receive, send)
+        holder = {}
+        scope["oms_fv"] = holder
+        st = {"start": None, "buf": None}
+
+        async def guarded(message):
+            if message["type"] == "http.response.start":
+                ctype = b""
+                for k, v in message.get("headers") or []:
+                    if k.lower() == b"content-type":
+                        ctype = v
+                if b"json" in ctype and not await _role_sees_formulation(holder.get("role")):
+                    st["start"], st["buf"] = message, bytearray()
+                    return
+                return await send(message)
+            if message["type"] == "http.response.body" and st["buf"] is not None:
+                st["buf"] += message.get("body", b"")
+                if message.get("more_body"):
+                    return
+                body = bytes(st["buf"])
+                st["buf"] = None
+                if b'"formulation"' in body:
+                    try:
+                        body = json.dumps(_strip_formulations(json.loads(body)), ensure_ascii=False,
+                                          allow_nan=False, separators=(",", ":")).encode("utf-8")
+                    except Exception:
+                        logger.exception("formulation guard could not parse a response")
+                        body = b'{"detail":"Response withheld"}'
+                start = st["start"]
+                start["headers"] = [(k, v) for k, v in (start.get("headers") or []) if k.lower() != b"content-length"] \
+                    + [(b"content-length", str(len(body)).encode())]
+                await send(start)
+                await send({"type": "http.response.body", "body": body})
+                return
+            await send(message)
+
+        await self.app(scope, receive, guarded)
+
 
 async def require_admin(user=Depends(get_current_user)):
     if user["role"] != "admin":
@@ -3191,6 +3276,8 @@ async def print_order_addresses(body: dict, user=Depends(get_current_user)):
 
     if not orders:
         raise HTTPException(status_code=404, detail="No valid orders found")
+    if not await _sees_formulation(user):
+        _strip_formulations(orders)
 
     customer_ids = list(set(o.get("customer_id", "") for o in orders if o.get("customer_id")))
     customers_list = await db.customers.find(
@@ -3342,6 +3429,8 @@ async def print_bulk_packaging_sheets(body: dict, user=Depends(get_current_user)
 
     if not orders:
         raise HTTPException(status_code=404, detail="No valid orders found")
+    if not await _sees_formulation(user):
+        _strip_formulations(orders)
 
     customer_ids = list(set(o.get("customer_id", "") for o in orders if o.get("customer_id")))
     customers_list = await db.customers.find(
@@ -4756,7 +4845,7 @@ def _sticker_lines(o: dict, source: str) -> list:
             lines.append({"key": key, "product": name, "sample": prefix == "s",
                           "qty": it.get("qty", it.get("quantity")), "unit": it.get("unit") or "",
                           "sku": it.get("sku") or "",
-                          "note": (it.get("description") or it.get("formulation") or "") if source == "oms" else "",
+                          "note": (it.get("description") or "") if source == "oms" else "",
                           "status": mark.get("status") or "pending", "by": mark.get("by") or "", "at": mark.get("at") or ""})
     return lines
 
@@ -4958,6 +5047,7 @@ async def update_settings(updates: dict, admin=Depends(require_admin)):
     if not filtered:
         raise HTTPException(status_code=400, detail="No valid settings to update")
     await db.settings.update_one({"_id": "global"}, {"$set": filtered}, upsert=True)
+    _FV_CACHE["at"] = 0.0
     return {"message": "Settings updated", **filtered}
 
 # GST Verification
@@ -5843,8 +5933,8 @@ async def admin_analytics(
 # Formulation History
 @api_router.get("/orders/formulation-history/{customer_id}")
 async def formulation_history(customer_id: str, user=Depends(get_current_user)):
-    if user["role"] not in ["admin", "packaging"]:
-        raise HTTPException(status_code=403, detail="Admin or packaging only")
+    if not await _sees_formulation(user):
+        raise HTTPException(status_code=403, detail="Formulations are not visible to you")
     orders = await db.orders.find(
         {"customer_id": customer_id, "status": {"$ne": "cancelled"}},
         {"_id": 0, "order_number": 1, "id": 1, "items": 1, "free_samples": 1,
@@ -5902,6 +5992,8 @@ async def print_order(order_id: str, size: str = "A4", token: str = ""):
     order = await db.orders.find_one({"id": order_id}, {"_id": 0})
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if not await _sees_formulation(user):
+        _strip_formulations(order)
     customer = _bill_customer(order, await db.customers.find_one({"id": order["customer_id"]}, {"_id": 0}))
     company = company_of(order)
 
@@ -15897,6 +15989,7 @@ async def location_staypoints(
 
 
 app.include_router(api_router)
+app.add_middleware(FormulationGuard)
 app.mount("/api/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
 app.add_middleware(
