@@ -24,6 +24,7 @@ import {
   CARRIER_RISK_GST_PERCENT, CARRIER_RISK_COURIER,
 } from "@/lib/carrierRisk";
 import SplitPayments, { SPLIT_MODE, SPLIT_LABEL, splitTotal, splitStatus, blankSplitRows } from "@/components/SplitPayments";
+import { BillToSelect } from "@/components/BillingEntities";
 
 const UNITS = ["mL", "L", "g", "Kg", "pcs", ""];
 const SHIPPING_METHODS = [
@@ -431,6 +432,7 @@ export default function EditOrder() {
   const [splitRows, setSplitRows] = useState(blankSplitRows());   // split payment: several payments for one order
   const [freeSamples, setFreeSamples] = useState([]);
   const [billingAddress, setBillingAddress] = useState(null);
+  const [billingEntityId, setBillingEntityId] = useState("");   // bill to another company of this customer
   const [shippingAddress, setShippingAddress] = useState(null);
   const [sameAsBilling, setSameAsBilling] = useState(true);
   const [showAddAddress, setShowAddAddress] = useState(false);
@@ -481,6 +483,7 @@ export default function EditOrder() {
       setSplitRows(o.payments?.length ? o.payments.map(r => ({ ...r, amount: String(r.amount) })) : blankSplitRows());
       setFreeSamples(o.free_samples || []);
       setBillingAddress(o.billing_address || null);
+      setBillingEntityId(o.billing_entity?.id || "");
       setShippingAddress(o.shipping_address || null);
       setSameAsBilling(!o.shipping_address_id || o.billing_address_id === o.shipping_address_id);
       setPaymentScreenshots(o.payment_screenshots || []);
@@ -712,6 +715,7 @@ export default function EditOrder() {
         free_samples: freeSamples.filter(s => s.item_name),
         payment_screenshots: paymentScreenshots,
         billing_address_id: billingAddress?.id || "",
+        billing_entity_id: billingEntityId,
         shipping_address_id: sameAsBilling ? (billingAddress?.id || "") : (shippingAddress?.id || ""),
         billing_address: billingAddress,
         shipping_address: sameAsBilling ? billingAddress : shippingAddress,
@@ -846,6 +850,7 @@ export default function EditOrder() {
           <Card>
             <CardHeader className="pb-3"><CardTitle className="text-base">Addresses</CardTitle></CardHeader>
             <CardContent className="space-y-4">
+              <BillToSelect customerId={order.customer_id} value={billingEntityId} onChange={setBillingEntityId} />
               <AddressSelector customerId={order.customer_id} label="Billing Address" selectedAddress={billingAddress}
                 onSelect={a => { setBillingAddress(a); if (sameAsBilling) setShippingAddress(a); }}
                 onAddNew={() => { setAddressTarget("billing"); setEditingAddrId(null); setNewAddr(emptyAddress()); setShowAddAddress(true); }}

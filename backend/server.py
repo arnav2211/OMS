@@ -435,6 +435,8 @@ class CustomerCreate(BaseModel):
     phone_numbers: List[str] = []
     email: Optional[str] = ""
     alias: Optional[str] = ""
+    # Other companies this customer buys for: [{id, name, gst_no}]. An order or PI can be billed to one.
+    billing_entities: Optional[List[dict]] = None
 
 class OrderItemModel(BaseModel):
     product_name: str
@@ -661,6 +663,7 @@ class OrderCreate(BaseModel):
     mode_of_payment: str = ""
     payment_mode_details: str = ""
     payments: List[dict] = []      # split payment: [{mode, amount, note}] - drives amount_paid when given
+    billing_entity_id: str = ""    # bill to one of the customer's other companies ("" = the customer itself)
     billing_address_id: str = ""
     shipping_address_id: str = ""
     extra_shipping_details: str = ""
@@ -706,6 +709,7 @@ class PICreate(BaseModel):
     billing_address_id: str = ""
     shipping_address_id: str = ""
     terms_and_conditions: str = ""
+    billing_entity_id: str = ""      # bill to one of the customer's other companies ("" = the customer itself)
 
 DEFAULT_PI_TERMS = [
     "Goods once sold will not be taken back or exchanged.",
@@ -833,6 +837,45 @@ def normalize_phone(phone: str) -> str:
 
 def validate_pincode(pincode: str) -> bool:
     return bool(re.match(r'^\d{6}$', pincode))
+
+def _clean_entities(rows) -> list:
+    """Billing companies of a customer -> [{id, name, gst_no}]; blank names dropped, GSTIN checked."""
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("name") or "").strip()
+        if not name:
+            continue
+        gst = str(r.get("gst_no") or "").upper().strip()
+        if gst and not validate_gst(gst):
+            raise HTTPException(status_code=400, detail=f"Invalid GSTIN for {name}")
+        out.append({"id": str(r.get("id") or uuid.uuid4()), "name": name[:150], "gst_no": gst})
+    return out
+
+
+def _resolve_entity(customer: Optional[dict], entity_id: str) -> Optional[dict]:
+    """The billing company snapshot stored on an order / PI (None = bill the customer itself)."""
+    if not entity_id or not customer:
+        return None
+    for e in customer.get("billing_entities") or []:
+        if e.get("id") == entity_id:
+            return {"id": e["id"], "name": e.get("name", ""), "gst_no": e.get("gst_no", "")}
+    raise HTTPException(status_code=400, detail="That billing company is no longer on this customer")
+
+
+def _bill_customer(doc: dict, customer: Optional[dict]) -> Optional[dict]:
+    """The customer as printed on a PI / order PDF: name and GSTIN of the chosen billing company,
+    with the customer's own name kept underneath."""
+    be = (doc or {}).get("billing_entity") or None
+    if not be or not customer:
+        return customer
+    c = dict(customer)
+    c["alias"] = customer.get("name", "")
+    c["name"] = be.get("name") or customer.get("name", "")
+    c["gst_no"] = be.get("gst_no", "")
+    return c
+
 
 def validate_gst(gst_no: str) -> bool:
     if not gst_no:
@@ -1034,6 +1077,7 @@ async def create_customer(req: CustomerCreate, user=Depends(get_current_user)):
         "phone_numbers": phones,
         "email": req.email.strip() if req.email else "",
         "alias": req.alias.strip() if req.alias else "",
+        "billing_entities": _clean_entities(req.billing_entities),
         "created_by": user["id"],
         "created_at": datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat()
@@ -1103,6 +1147,8 @@ async def update_customer(customer_id: str, req: CustomerCreate, user=Depends(ge
         "alias": req.alias.strip() if req.alias else "",
         "updated_at": datetime.now(timezone.utc).isoformat()
     }
+    if req.billing_entities is not None:          # older screens do not send it: leave the list alone
+        update_data["billing_entities"] = _clean_entities(req.billing_entities)
     result = await db.customers.update_one({"id": customer_id}, {"$set": update_data})
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Customer not found")
@@ -1497,6 +1543,7 @@ async def create_order(req: OrderCreate, user=Depends(get_current_user)):
         "updated_at": datetime.now(timezone.utc).isoformat()
     }
     _apply_split(order_doc, grand_total)          # split payment rows decide paid / status / mode
+    order_doc["billing_entity"] = _resolve_entity(customer, req.billing_entity_id)
     await db.orders.insert_one(order_doc)
     created = await db.orders.find_one({"id": order_doc["id"]}, {"_id": 0})
     if order_doc.get("shopify_order_id") and _shopify_configured():
@@ -1664,7 +1711,7 @@ async def list_orders(
         # Enrich with customer details
         c = custs.get(o.get("customer_id"), {})
         o["customer_phone"] = c.get("phone_numbers", [])
-        o["customer_gst_no"] = c.get("gst_no", "")
+        o["customer_gst_no"] = (o.get("billing_entity") or {}).get("gst_no") or c.get("gst_no", "")
         o["customer_alias"] = c.get("alias", "")
 
         # Hide telecaller info for non-admin (the media team sees orders as admin does)
@@ -1775,7 +1822,7 @@ async def get_order(order_id: str, user=Depends(get_current_user)):
             order["customer_alias"] = cust.get("alias", "")
             order["customer_name"] = cust.get("name", order.get("customer_name", ""))
             order["customer_phone"] = cust.get("phone_numbers", [])
-            order["customer_gst_no"] = cust.get("gst_no", "")
+            order["customer_gst_no"] = (order.get("billing_entity") or {}).get("gst_no") or cust.get("gst_no", "")
             order["customer_email"] = cust.get("email", "")
     # Hide telecaller info for non-admin (keep telecaller_id for telecaller's own-order check)
     if user["role"] == "telecaller":
@@ -1874,6 +1921,9 @@ async def update_order(order_id: str, updates: dict, user=Depends(get_current_us
     order = await db.orders.find_one({"id": order_id}, {"_id": 0})
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    # The edit form always sends the billing company; an unchanged one is not an edit.
+    if "billing_entity_id" in updates and str(updates.get("billing_entity_id") or "") == ((order.get("billing_entity") or {}).get("id") or ""):
+        updates.pop("billing_entity_id")
 
     if user["role"] == "accounts":
         # Accounts reconcile payments; they must not touch items, pricing or
@@ -2108,6 +2158,9 @@ async def update_order(order_id: str, updates: dict, user=Depends(get_current_us
 
     if "items" in updates or "free_samples" in updates:
         _sticker_edit_diff(order, updates, user["name"])     # the media team sees what changed
+    if "billing_entity_id" in updates:
+        bcust = await db.customers.find_one({"id": updates.get("customer_id") or order.get("customer_id")}, {"_id": 0})
+        updates["billing_entity"] = _resolve_entity(bcust, str(updates.pop("billing_entity_id") or ""))
     if "payments" in updates or (order.get("payments") and "grand_total" in updates):
         if "payments" not in updates:
             updates["payments"] = order.get("payments")
@@ -3287,7 +3340,7 @@ async def print_bulk_packaging_sheets(body: dict, user=Depends(get_current_user)
                               fontName='Helvetica-Bold', alignment=TA_RIGHT)
 
     for index, order in enumerate(orders):
-        customer = customers.get(order.get("customer_id", ""))
+        customer = _bill_customer(order, customers.get(order.get("customer_id", "")))
         company = company_of(order)
 
         # ── 1. HEADER ──
@@ -5804,7 +5857,7 @@ async def print_order(order_id: str, size: str = "A4", token: str = ""):
     order = await db.orders.find_one({"id": order_id}, {"_id": 0})
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    customer = await db.customers.find_one({"id": order["customer_id"]}, {"_id": 0})
+    customer = _bill_customer(order, await db.customers.find_one({"id": order["customer_id"]}, {"_id": 0}))
     company = company_of(order)
 
     page_size = A5 if size == "A5" else A4
@@ -6124,6 +6177,7 @@ async def create_pi(req: PICreate, user=Depends(get_current_user)):
         "id": str(uuid.uuid4()),
         "pi_number": pi_number,
         "company": company["key"],
+        "billing_entity": _resolve_entity(customer, req.billing_entity_id),
         "bank_account": req.bank_account if req.bank_account else "",
         "discount_enabled": bool(getattr(req, "discount_enabled", False)),
         "discount_mode": getattr(req, "discount_mode", "total") or "total",
@@ -6187,7 +6241,7 @@ async def list_pis(search: Optional[str] = None, page: int = 1, page_size: int =
     for pi in pis:
         c = custs.get(pi.get("customer_id"), {})
         pi["customer_phone"] = c.get("phone_numbers", [])
-        pi["customer_gst"] = c.get("gst_no", "")
+        pi["customer_gst"] = (pi.get("billing_entity") or {}).get("gst_no") or c.get("gst_no", "")
         pi["customer_alias"] = c.get("alias", "")
     return {"pis": pis, "total": total, "page": page, "page_size": page_size, "total_pages": (total + page_size - 1) // page_size}
 
@@ -6203,7 +6257,7 @@ async def get_pi(pi_id: str, user=Depends(get_current_user)):
             pi["customer_alias"] = cust.get("alias", "")
             pi["customer_name"] = cust.get("name", pi.get("customer_name", ""))
             pi["customer_phone"] = cust.get("phone_numbers", [])
-            pi["customer_gst_no"] = cust.get("gst_no", "")
+            pi["customer_gst_no"] = (pi.get("billing_entity") or {}).get("gst_no") or cust.get("gst_no", "")
             pi["customer_email"] = cust.get("email", "")
     return pi
 
@@ -6273,6 +6327,7 @@ async def update_pi(pi_id: str, req: PICreate, user=Depends(get_current_user)):
 
     update_data = {
         "customer_id": req.customer_id,
+        "billing_entity": _resolve_entity(customer, req.billing_entity_id),
         "customer_name": customer["name"] if customer else pi["customer_name"],
         "company": company_of({"company": req.company})["key"],
         "bank_account": req.bank_account if req.bank_account else "",
@@ -6329,6 +6384,7 @@ async def duplicate_order(order_id: str, user=Depends(get_current_user)):
     return {
         "customer_id": order.get("customer_id", ""),
         "customer_name": cust["name"] if cust else order.get("customer_name", ""),
+        "billing_entity_id": (order.get("billing_entity") or {}).get("id", ""),
         "purpose": order.get("purpose", ""),
         "items": order.get("items", []),
         "gst_applicable": order.get("gst_applicable", False),
@@ -6361,6 +6417,7 @@ async def duplicate_pi(pi_id: str, user=Depends(get_current_user)):
     return {
         "customer_id": pi.get("customer_id", ""),
         "customer_name": cust["name"] if cust else pi.get("customer_name", ""),
+        "billing_entity_id": (pi.get("billing_entity") or {}).get("id", ""),
         "items": pi.get("items", []),
         "gst_applicable": pi.get("gst_applicable", False),
         "show_rate": pi.get("show_rate", True),
@@ -6373,6 +6430,7 @@ async def duplicate_pi(pi_id: str, user=Depends(get_current_user)):
         "shipping_address_id": pi.get("shipping_address_id", ""),
         "billing_address": pi.get("billing_address"),
         "shipping_address": pi.get("shipping_address"),
+        "billing_entity": pi.get("billing_entity"),
     }
 
 
@@ -6477,6 +6535,7 @@ async def make_pi_from_order(order_id: str, req: MakePIRequest, user=Depends(get
         "company": company["key"],
         "bank_account": req.bank_account if req.bank_account else "",
         **discount_config,
+        "billing_entity": order.get("billing_entity"),
         "customer_id": order.get("customer_id", ""),
         "customer_name": order.get("customer_name", ""),
         "items": items,
@@ -6554,6 +6613,7 @@ async def convert_pi_to_order(pi_id: str, body: dict, user=Depends(get_current_u
         "shipping_address_id": pi.get("shipping_address_id", ""),
         "billing_address": pi.get("billing_address"),
         "shipping_address": pi.get("shipping_address"),
+        "billing_entity": pi.get("billing_entity"),
         "free_samples": pi.get("free_samples", []),
         "telecaller_id": user["id"],
         "telecaller_name": user["name"],
@@ -6583,7 +6643,7 @@ async def generate_pi_pdf(pi_id: str, token: str = ""):
     pi = await db.proforma_invoices.find_one({"id": pi_id}, {"_id": 0})
     if not pi:
         raise HTTPException(status_code=404, detail="PI not found")
-    customer = await db.customers.find_one({"id": pi["customer_id"]}, {"_id": 0})
+    customer = _bill_customer(pi, await db.customers.find_one({"id": pi["customer_id"]}, {"_id": 0}))
     company = company_of(pi)
 
     buffer = io.BytesIO()

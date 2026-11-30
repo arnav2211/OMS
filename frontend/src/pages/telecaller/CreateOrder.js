@@ -25,6 +25,7 @@ import {
   CARRIER_RISK_GST_PERCENT, CARRIER_RISK_COURIER,
 } from "@/lib/carrierRisk";
 import SplitPayments, { SPLIT_MODE, SPLIT_LABEL, splitTotal, splitStatus, blankSplitRows } from "@/components/SplitPayments";
+import { BillToSelect } from "@/components/BillingEntities";
 
 const UNITS = ["mL", "L", "g", "Kg", "pcs", ""];
 const SHIPPING_METHODS = [
@@ -160,6 +161,7 @@ export default function CreateOrder() {
 
   // Address selection
   const [billingAddress, setBillingAddress] = useState(null);
+  const [billingEntityId, setBillingEntityId] = useState("");   // bill to another company of this customer
   const [shippingAddress, setShippingAddress] = useState(null);
   const [sameAsBilling, setSameAsBilling] = useState(true);
   const [showAddAddress, setShowAddAddress] = useState(false);
@@ -209,6 +211,7 @@ export default function CreateOrder() {
       setRemark(pi.remark || "");
       setFreeSamples(pi.free_samples || []);
       // Pre-select customer
+      setBillingEntityId(pi.billing_entity?.id || "");
       if (pi.customer_id) {
         api.get(`/customers/${pi.customer_id}`).then(cr => {
           setSelectedCustomer(cr.data);
@@ -230,6 +233,7 @@ export default function CreateOrder() {
     if (!duplicateOrderId) return;
     api.post(`/orders/${duplicateOrderId}/duplicate`).then(r => {
       const d = r.data;
+      setBillingEntityId(d.billing_entity_id || "");
       if (d.customer_id) {
         api.get(`/customers/${d.customer_id}`).then(cr => {
           setSelectedCustomer(cr.data);
@@ -524,6 +528,7 @@ export default function CreateOrder() {
         payment_mode_details: paymentModeDetails,
         free_samples: freeSamples.filter(s => s.item_name),
         billing_address_id: billingAddress?.id || "",
+        billing_entity_id: billingEntityId,
         shipping_address_id: sameAsBilling ? (billingAddress?.id || "") : (shippingAddress?.id || ""),
         extra_shipping_details: extraShippingDetails,
       };
@@ -561,7 +566,7 @@ export default function CreateOrder() {
               </div>
               <div className="flex gap-2">
                 <Button variant="outline" size="sm" onClick={openEditCustomer} data-testid="edit-customer-btn"><Edit className="w-3 h-3 mr-1" /> Edit</Button>
-                <Button variant="outline" size="sm" onClick={() => { setSelectedCustomer(null); setBillingAddress(null); setShippingAddress(null); }} data-testid="change-customer-btn">Change</Button>
+                <Button variant="outline" size="sm" onClick={() => { setSelectedCustomer(null); setBillingEntityId(""); setBillingAddress(null); setShippingAddress(null); }} data-testid="change-customer-btn">Change</Button>
               </div>
             </div>
           ) : (
@@ -596,6 +601,7 @@ export default function CreateOrder() {
         <Card>
           <CardHeader className="pb-3"><CardTitle className="text-base">Addresses</CardTitle></CardHeader>
           <CardContent className="space-y-4">
+            <BillToSelect customerId={selectedCustomer.id} value={billingEntityId} onChange={setBillingEntityId} />
             <AddressSelector customerId={selectedCustomer.id} label="Billing Address" selectedAddress={billingAddress}
               onSelect={(a) => { setBillingAddress(a); if (sameAsBilling) setShippingAddress(a); }}
               onAddNew={() => { setAddressTarget("billing"); setEditingAddrId(null); setNewAddr(emptyAddress()); setShowAddAddress(true); }}

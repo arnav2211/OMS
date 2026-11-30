@@ -545,6 +545,12 @@ export default function OrderDetail() {
             </div>
           )}
           <div className="flex justify-between"><span className="text-sm text-muted-foreground">Customer</span><span className="text-sm font-medium">{order.customer_name}{customerAlias ? <span className="text-muted-foreground font-normal"> ({customerAlias})</span> : ""}</span></div>
+          {order.billing_entity?.name && (
+            <div className="flex justify-between gap-2" data-testid="billed-to">
+              <span className="text-sm text-muted-foreground">Billed to</span>
+              <span className="text-sm font-medium text-right">{order.billing_entity.name}{order.billing_entity.gst_no ? <span className="block text-xs font-mono text-muted-foreground">GSTIN {order.billing_entity.gst_no}</span> : ""}</span>
+            </div>
+          )}
           {customerPhone && (
             <div className="flex justify-between items-center">
               <span className="text-sm text-muted-foreground">Phone</span>

@@ -12,6 +12,7 @@ import { Link } from "react-router-dom";
 import { Badge } from "@/components/ui/badge";
 import { useAuth } from "@/contexts/AuthContext";
 import { INDIAN_STATES } from "@/lib/indianStates";
+import { BillingEntitiesEditor, entitiesInvalid } from "@/components/BillingEntities";
 
 export default function Customers() {
   const { user } = useAuth();
@@ -58,13 +59,13 @@ export default function Customers() {
 
   const openEdit = (c) => {
     setEditingId(c.id);
-    setForm({ name: c.name, gst_no: c.gst_no || "", phone_numbers: c.phone_numbers?.length ? [...c.phone_numbers] : [""], email: c.email || "", alias: c.alias || "" });
+    setForm({ name: c.name, gst_no: c.gst_no || "", phone_numbers: c.phone_numbers?.length ? [...c.phone_numbers] : [""], email: c.email || "", alias: c.alias || "", billing_entities: c.billing_entities || [] });
     setShowDialog(true);
   };
 
   const openNew = () => {
     setEditingId(null);
-    setForm({ name: "", gst_no: "", phone_numbers: [""], email: "", alias: "" });
+    setForm({ name: "", gst_no: "", phone_numbers: [""], email: "", alias: "", billing_entities: [] });
     setShowDialog(true);
   };
 
@@ -88,7 +89,9 @@ export default function Customers() {
       return toast.error("Invalid GST number format");
     }
     if (form.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) return toast.error("Invalid email format");
-    const payload = { ...form, phone_numbers: phones };
+    const beErr = entitiesInvalid(form.billing_entities);
+    if (beErr) return toast.error(beErr);
+    const payload = { ...form, phone_numbers: phones, billing_entities: (form.billing_entities || []).filter(e => e.name?.trim()) };
     try {
       if (editingId) { await api.put(`/customers/${editingId}`, payload); toast.success("Customer updated"); setShowDialog(false); }
       else {
@@ -178,7 +181,7 @@ export default function Customers() {
                     <TableRow data-testid={`customer-row-${c.id}`}>
                       <TableCell className="font-medium">{c.name}{c.alias ? <span className="text-xs text-muted-foreground ml-1">({c.alias})</span> : ""}</TableCell>
                       <TableCell className="text-sm hidden sm:table-cell">{c.phone_numbers?.join(", ")}</TableCell>
-                      <TableCell className="text-sm font-mono hidden sm:table-cell">{c.gst_no || "-"}</TableCell>
+                      <TableCell className="text-sm font-mono hidden sm:table-cell">{c.gst_no || "-"}{c.billing_entities?.length ? <div className="text-[11px] font-sans text-muted-foreground">+{c.billing_entities.length} other compan{c.billing_entities.length > 1 ? "ies" : "y"}</div> : null}</TableCell>
                       <TableCell className="text-sm hidden sm:table-cell">{c.email || "-"}</TableCell>
                       <TableCell>
                         <div className="flex gap-1">
@@ -276,6 +279,7 @@ export default function Customers() {
             ))}
             <div><Label className="text-xs">Email (optional)</Label><Input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} data-testid="cust-dialog-email" /></div>
             <div><Label className="text-xs">Alias (optional)</Label><Input value={form.alias || ""} onChange={(e) => setForm({ ...form, alias: e.target.value })} placeholder="Short name / nickname" data-testid="cust-dialog-alias" /></div>
+            <BillingEntitiesEditor value={form.billing_entities} onChange={(v) => setForm({ ...form, billing_entities: v })} />
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowDialog(false)}>Cancel</Button>

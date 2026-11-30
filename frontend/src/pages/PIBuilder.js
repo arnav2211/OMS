@@ -23,6 +23,7 @@ import {
   CARRIER_RISK_GST_PERCENT, CARRIER_RISK_COURIER,
 } from "@/lib/carrierRisk";
 import { useAuth } from "@/contexts/AuthContext";
+import { BillToSelect } from "@/components/BillingEntities";
 
 const UNITS = ["mL", "L", "g", "Kg", "pcs", ""];
 const GST_RATES = [0, 5, 18];
@@ -125,6 +126,7 @@ export default function PIBuilder() {
   const [submitting, setSubmitting] = useState(false);
   const [freeSamples, setFreeSamples] = useState([]);
   const [billingAddress, setBillingAddress] = useState(null);
+  const [billingEntityId, setBillingEntityId] = useState("");   // bill to another company of this customer
   const [shippingAddress, setShippingAddress] = useState(null);
   const [sameAsBilling, setSameAsBilling] = useState(true);
   const [showAddAddress, setShowAddAddress] = useState(false);
@@ -309,7 +311,7 @@ export default function PIBuilder() {
   };
 
   const openNewPI = () => {
-    setEditingPi(null); setSelectedCustomer(null); setCustomerSearch(""); setItems([emptyItem()]);
+    setEditingPi(null); setSelectedCustomer(null); setBillingEntityId(""); setCustomerSearch(""); setItems([emptyItem()]);
     setGstApplicable(false); setCompany("citspray"); setShowRate(true);
     setDiscountEnabled(false); setDiscountMode("total"); setDiscountValue(0); setDiscountIsPercent(false); setShippingCharge(0); setAdditionalCharges([]);
     setCarrierRiskApplicable(false); setRemark("");
@@ -324,6 +326,7 @@ export default function PIBuilder() {
       setEditingPi(fullPi);
       const cust = customers.find(c => c.id === fullPi.customer_id);
       setSelectedCustomer(cust || { id: fullPi.customer_id, name: fullPi.customer_name });
+      setBillingEntityId(fullPi.billing_entity?.id || "");
       setItems(fullPi.items?.length ? fullPi.items.map(i => ({ ...i })) : [emptyItem()]);
       setGstApplicable(fullPi.gst_applicable); setCompany(fullPi.company || "citspray");
       setDiscountEnabled(!!fullPi.discount_enabled); setDiscountMode(fullPi.discount_mode || "total");
@@ -376,6 +379,7 @@ export default function PIBuilder() {
         terms_and_conditions: termsAndConditions,
         free_samples: freeSamples.filter(s => s.item_name),
         billing_address_id: billingAddress?.id || "",
+        billing_entity_id: billingEntityId,
         shipping_address_id: sameAsBilling ? (billingAddress?.id || "") : (shippingAddress?.id || ""),
       };
       if (editingPi) { await api.put(`/proforma-invoices/${editingPi.id}`, payload); toast.success("PI updated"); }
@@ -494,6 +498,7 @@ export default function PIBuilder() {
                               const cust = customers.find(c => c.id === d.customer_id);
                               setEditingPi(null);
                               setSelectedCustomer(cust || { id: d.customer_id, name: d.customer_name });
+                              setBillingEntityId(d.billing_entity_id || "");
                               setItems(d.items?.length ? d.items.map(i => ({ ...i })) : [emptyItem()]);
                               setGstApplicable(d.gst_applicable); setCompany(d.company || "citspray");
                               setDiscountEnabled(!!d.discount_enabled); setDiscountMode(d.discount_mode || "total");
@@ -543,7 +548,7 @@ export default function PIBuilder() {
                   </div>
                   <div className="flex gap-2">
                     <Button variant="outline" size="sm" onClick={openEditCustomer} data-testid="pi-edit-customer-btn"><Edit className="w-3 h-3 mr-1" /> Edit</Button>
-                    <Button variant="outline" size="sm" onClick={() => { setSelectedCustomer(null); setBillingAddress(null); setShippingAddress(null); }}>Change</Button>
+                    <Button variant="outline" size="sm" onClick={() => { setSelectedCustomer(null); setBillingEntityId(""); setBillingAddress(null); setShippingAddress(null); }}>Change</Button>
                   </div>
                 </div>
               ) : (
@@ -578,6 +583,7 @@ export default function PIBuilder() {
             <Card>
               <CardHeader className="pb-3"><CardTitle className="text-base">Addresses</CardTitle></CardHeader>
               <CardContent className="space-y-4">
+                <BillToSelect customerId={selectedCustomer.id} value={billingEntityId} onChange={setBillingEntityId} />
                 <AddressSelector customerId={selectedCustomer.id} label="Billing Address" selectedAddress={billingAddress}
                   onSelect={(a) => { setBillingAddress(a); if (sameAsBilling) setShippingAddress(a); }}
                   onAddNew={() => { setAddressTarget("billing"); setEditingAddrId(null); setNewAddr(emptyAddress()); setShowAddAddress(true); }}
