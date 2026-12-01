@@ -10827,8 +10827,68 @@ def _sm_gone(status: str) -> bool:
     return bool(s) and not any(w in s for w in SM_WAITING_WORDS) and any(w in s for w in SM_GONE_WORDS)
 
 
+async def _sm_adopt_panel_bookings() -> int:
+    """Orders pushed from the OMS but booked by hand in the Shipmozo panel (e.g. a cheaper
+    courier picked there): take that booking - courier, AWB, rate, label - into the order."""
+    n = 0
+    async for o in ship_orders.find({"shipmozo_pushed.sm_order_id": {"$nin": ["", None]},
+                                     "shipmozo_shipment.awb": {"$in": ["", None]},
+                                     "status": {"$nin": ["dispatched", "cancelled"]}}, {"_id": 0}).limit(50):
+        prev = o["shipmozo_pushed"]
+        try:
+            ok, d, msg = await _sm_call("GET", f"/get-order-detail/{prev['sm_order_id']}")
+        except Exception as e:
+            logging.warning(f"shipmozo detail {prev['sm_order_id']}: {e}")
+            continue
+        awb = _sm_find(d, "awb_number", "awb") if ok else None
+        if not awb or "CANCEL" in str(_sm_find(d, "order_status") or "").upper():
+            continue
+        awb = str(awb)
+        courier = str(_sm_find(d, "courier_company", "courier_name", "courier") or "Shipmozo")
+        rate = _sm_find(d, "total_shipping_charges", "shipping_charges")
+        try:
+            rate = round(float(rate), 2)
+        except (TypeError, ValueError):
+            rate = None
+        label_url = ""
+        try:
+            pdf = await _sm_label_png(awb)
+            fname = f"{uuid.uuid4()}.pdf"
+            async with aiofiles.open(UPLOAD_DIR / fname, "wb") as f:
+                await f.write(pdf)
+            label_url = f"/api/uploads/{fname}"
+        except Exception as e:
+            logging.warning(f"shipmozo label {awb}: {e}")
+        now = datetime.now(timezone.utc).isoformat()
+        quoted = o.get("shipmozo_courier") or {}
+        shipment = {
+            "reference": prev.get("reference") or o.get("order_number"), "sm_order_id": prev["sm_order_id"],
+            "awb": awb, "tracking_id": awb, "lr_number": str(_sm_find(d, "lr_number") or ""),
+            "courier_id": _sm_find(d, "courier_id"), "courier_name": courier, "rate": rate, "etd": "",
+            "auto_pickup": True,
+            "pickup_note": f"Booked in the Shipmozo panel" + (f" instead of {quoted.get('name')}" if quoted.get("name") and quoted.get("name") != courier else ""),
+            "is_cod": str(_sm_find(d, "payment_type") or "").upper() == "COD",
+            "cod_amount": float(_sm_find(d, "collectable_amount") or 0),
+            "weight_kg": round(float(_sm_find(d, "weight") or 0) / 1000, 3) or quoted.get("weight_kg"),
+            "weight_source": "shipmozo", "label_url": label_url,
+            "booked_by": "Shipmozo panel", "booked_at": now,
+        }
+        await ship_orders.update_one({"id": o["id"]}, {"$set": {
+            "shipmozo_shipment": shipment, "courier_name": "Shipmozo", "dispatch.courier_name": "Shipmozo",
+            "shipmozo_courier": {**quoted, "courier_id": shipment["courier_id"], "name": courier,
+                                 "rate": rate if rate is not None else quoted.get("rate"), "quoted_at": now},
+            "updated_at": now}, "$unset": {"shipmozo_pushed": ""}})
+        n += 1
+        logging.info(f"Shipmozo panel booking taken over: {o.get('order_number')} {courier} {awb}")
+    return n
+
+
 async def _shipmozo_sync_all() -> int:
     """Booked Shipmozo orders that the courier has collected become dispatched."""
+    try:
+        await _sm_adopt_panel_bookings()
+    except Exception as e:
+        logging.error(f"Shipmozo panel-booking check failed: {e}")
     n = 0
     async for o in ship_orders.find({"shipmozo_shipment.awb": {"$nin": ["", None]},
                                    "status": {"$nin": ["dispatched", "cancelled"]}}, {"_id": 0}).limit(100):
