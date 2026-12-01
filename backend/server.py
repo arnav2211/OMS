@@ -10264,7 +10264,7 @@ async def _shiprocket_sync_all() -> int:
             continue
         td = (d or {}).get("tracking_data") or {}
         status = td.get("shipment_status")
-        current = " ".join(str(t.get("current_status") or "") for t in (td.get("shipment_track") or [])).lower()
+        current = re.sub(r"[-_/]+", " ", " ".join(str(t.get("current_status") or "") for t in (td.get("shipment_track") or [])).lower())
         gone = (isinstance(status, int) and status in SR_GONE_STATUSES) or any(w in current for w in SR_GONE_WORDS)
         if not gone:
             continue
@@ -10818,12 +10818,12 @@ async def shipmozo_dispatch(req: ShipmozoDispatchRequest, user=Depends(get_curre
 
 # Shipmozo's current_status is free text; "Pickup Pending" / "Not Picked" mean still with us.
 SM_GONE_WORDS = ("picked up", "pickup done", "pickup completed", "pickup complete", "picked", "in transit", "intransit", "shipped", "out for delivery",
-                 "delivered", "reached", "dispatched")
+                 "delivered", "reached", "dispatched", "transit")
 SM_WAITING_WORDS = ("pending", "not picked", "cancel", "manifest", "booked", "ready", "scheduled", "failed pickup", "pickup failed")
 
 
 def _sm_gone(status: str) -> bool:
-    s = (status or "").lower()
+    s = re.sub(r"[-_/]+", " ", (status or "").lower())     # "In-Transit", "Picked_Up" ...
     return bool(s) and not any(w in s for w in SM_WAITING_WORDS) and any(w in s for w in SM_GONE_WORDS)
 
 
@@ -11350,7 +11350,7 @@ XB_WAITING_WORDS = ("pending", "not picked", "cancel", "booked", "manifest", "pi
 
 
 def _xb_gone(status: str) -> bool:
-    s = (status or "").lower()
+    s = re.sub(r"[-_/]+", " ", (status or "").lower())
     return bool(s) and not any(w in s for w in XB_WAITING_WORDS) and any(w in s for w in XB_GONE_WORDS)
 
 
