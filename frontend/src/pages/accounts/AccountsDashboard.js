@@ -51,6 +51,13 @@ function MetricCard({ icon: Icon, label, value, sub, iconCls }) {
 export default function AccountsDashboard() {
   const { user } = useAuth();
   const [tab, setTab] = useState("invoices");
+  const [settlePending, setSettlePending] = useState(0);
+  useEffect(() => {
+    const get = () => api.get("/settlements/pending-count").then((r) => setSettlePending(r.data.count || 0)).catch(() => {});
+    get();
+    const t = setInterval(get, 300000);
+    return () => clearInterval(t);
+  }, []);
   const [period, setPeriod] = useState("today");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
@@ -270,7 +277,10 @@ export default function AccountsDashboard() {
         <TabsList className="mb-4">
           <TabsTrigger value="invoices" data-testid="tab-invoices">Tax Invoices (GST Orders)</TabsTrigger>
           <TabsTrigger value="payment" data-testid="tab-payment">Payment Check (All Orders)</TabsTrigger>
-          <TabsTrigger value="cashfree" data-testid="tab-cashfree">Website Settlements (Cashfree)</TabsTrigger>
+          <TabsTrigger value="cashfree" data-testid="tab-cashfree">
+            Website Settlements
+            {settlePending > 0 && <span className="ml-1.5 rounded-full bg-red-600 px-1.5 text-[11px] font-semibold text-white">{settlePending}</span>}
+          </TabsTrigger>
         </TabsList>
 
         {/* ── INVOICES TAB ─────────────────────────────────── */}
@@ -547,7 +557,7 @@ export default function AccountsDashboard() {
           </Card>
         </TabsContent>
         <TabsContent value="cashfree">
-          {tab === "cashfree" && <CashfreeSettlements />}
+          {tab === "cashfree" && <CashfreeSettlements onChanged={setSettlePending} />}
         </TabsContent>
       </Tabs>
 

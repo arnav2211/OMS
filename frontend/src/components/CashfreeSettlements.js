@@ -14,25 +14,28 @@ const day = (s) => {
   return isNaN(d) ? s : d.toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
 };
 
-export default function CashfreeSettlements() {
+export default function CashfreeSettlements({ onChanged }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState("");
   const [show, setShow] = useState("pending");
   const [fix, setFix] = useState({});
+  const [section, setSection] = useState("online");
+  const [codFix, setCodFix] = useState({});
 
   const load = useCallback(async (refresh = false) => {
     setLoading(true);
     try {
       const r = await api.get(`/cashfree/settlements${refresh ? "?refresh=true" : ""}`);
       setData(r.data);
-      if (refresh) toast.success("Fetched latest settlements from Cashfree");
+      onChanged && onChanged(r.data.pending || 0);
+      if (refresh) toast.success("Fetched latest settlements and COD remittances");
     } catch (e) {
       toast.error(e.response?.data?.detail || "Could not load settlements");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onChanged]);
 
   useEffect(() => { load(false); }, [load]);
 
@@ -79,14 +82,50 @@ Its orders go back to payment pending.`)) return;
     }
   };
 
+  const codAction = async (url, body, msg, id) => {
+    setBusy(id);
+    try {
+      const r = await api.post(url, body || {});
+      const list = r.data.marked || r.data.undone || [];
+      toast.success(`${msg}${list.length ? ": " + list.join(", ") : ""}`);
+      load(false);
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Failed");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const codSetOrders = async (r) => {
+    try {
+      await api.put(`/cod-remittances/${encodeURIComponent(r.key)}/orders`, { order_numbers: codFix[r.key] || "" });
+      toast.success("Orders updated");
+      setCodFix((f) => ({ ...f, [r.key]: undefined }));
+      load(false);
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Failed");
+    }
+  };
+
   if (!data) return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
-  if (!data.configured) return <div className="p-6 text-sm text-muted-foreground">Cashfree is not connected.</div>;
 
   const items = (data.items || []).filter((s) => (show === "all" ? true : !s.bank_confirmed));
   const pendingCount = (data.items || []).filter((s) => !s.bank_confirmed).length;
+  const cod = data.cod || { remittances: [], waiting: [], manual: [] };
+  const remits = (cod.remittances || []).filter((r) => (show === "all" ? true : !r.bank_confirmed && r.utr));
+  const codPending = (cod.remittances || []).filter((r) => !r.bank_confirmed && r.utr).length;
 
   return (
     <div className="space-y-4">
+      <div className="flex gap-2 border-b pb-2">
+        <Button size="sm" variant={section === "online" ? "default" : "ghost"} onClick={() => setSection("online")}>
+          Online (Cashfree){pendingCount > 0 && <span className="ml-1.5 rounded-full bg-red-600 px-1.5 text-[11px] text-white">{pendingCount}</span>}
+        </Button>
+        <Button size="sm" variant={section === "cod" ? "default" : "ghost"} onClick={() => setSection("cod")}>
+          COD (couriers){codPending > 0 && <span className="ml-1.5 rounded-full bg-red-600 px-1.5 text-[11px] text-white">{codPending}</span>}
+        </Button>
+      </div>
+      {section === "online" && (<>
       <div className="rounded-md border border-blue-500/30 bg-blue-500/10 p-3 text-sm text-foreground">
         Website payments are collected by Cashfree and paid into the bank in batches, after Cashfree takes its fee.
         For each batch below, find the <b>bank amount</b> (with the UTR) in the bank statement, then click <b>Found in bank</b>.
@@ -198,6 +237,126 @@ Its orders go back to payment pending.`)) return;
           </div>
         );
       })}
+      </>)}
+
+      {section === "cod" && (<>
+        <div className="rounded-md border border-blue-500/30 bg-blue-500/10 p-3 text-sm text-foreground">
+          For COD website orders, the courier collects the cash and sends it to the bank in batches (remittances).
+          Find the <b>amount</b> with its <b>UTR</b> in the bank statement, then click <b>Found in bank</b>.
+          Amazon Shipping has no remittance feed: when its money arrives, mark that order received below.
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant={show === "pending" ? "default" : "outline"} onClick={() => setShow("pending")}>To check ({codPending})</Button>
+          <Button size="sm" variant={show === "all" ? "default" : "outline"} onClick={() => setShow("all")}>All</Button>
+          <Button size="sm" variant="outline" onClick={() => load(true)} disabled={loading}>
+            <RefreshCw className={`w-4 h-4 mr-1 ${loading ? "animate-spin" : ""}`} /> Fetch from couriers
+          </Button>
+        </div>
+
+        {remits.length === 0 && <div className="p-4 text-sm text-muted-foreground">No COD remittance to check.</div>}
+        {remits.map((r) => (
+          <div key={r.key} className={`rounded-lg border p-4 bg-card text-card-foreground ${r.bank_confirmed ? "border-green-500/50" : ""}`}>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="text-xs uppercase tracking-wide text-muted-foreground flex items-center gap-1">
+                  <Landmark className="w-3.5 h-3.5" /> {r.courier} COD remittance · look for this credit in the bank
+                </div>
+                <div className="text-2xl font-bold text-foreground">{inr(r.amount)}</div>
+                <div className="text-sm text-foreground">UTR <span className="font-mono font-medium select-all">{r.utr || "not paid yet"}</span></div>
+                <div className="text-xs text-muted-foreground">Paid {r.date}{r.charges > 0 ? ` · COD collected ${inr(r.gross)}, courier kept ${inr(r.charges)}` : ""}</div>
+              </div>
+              <div className="text-right space-y-2">
+                {r.bank_confirmed ? (
+                  <>
+                    <Badge className="bg-green-600"><CheckCircle className="w-3.5 h-3.5 mr-1" /> Received · {r.confirmed_by}</Badge>
+                    <div><Button size="sm" variant="outline" disabled={busy === r.key}
+                      onClick={() => window.confirm(`Undo "Found in bank" for ${inr(r.amount)}? Its orders go back to payment pending.`) && codAction(`/cod-remittances/${encodeURIComponent(r.key)}/undo`, null, "Undone", r.key)}>Undo</Button></div>
+                  </>
+                ) : r.utr ? (
+                  <>
+                    <Badge variant="outline" className="border-amber-500 text-amber-500"><Clock className="w-3.5 h-3.5 mr-1" /> Check bank</Badge>
+                    <div><Button size="sm" disabled={busy === r.key || !(r.orders || []).length}
+                      onClick={() => window.confirm(`Confirm ${inr(r.amount)} (UTR ${r.utr}) is in the bank statement?\n\n${(r.orders || []).length} order(s) will be marked payment received.`) && codAction(`/cod-remittances/${encodeURIComponent(r.key)}/received`, null, "Marked received", r.key)}>
+                      Found in bank: mark {(r.orders || []).length} order(s) received</Button></div>
+                  </>
+                ) : <Badge variant="outline">Courier has not paid yet</Badge>}
+              </div>
+            </div>
+            <table className="mt-3 w-full text-sm text-foreground">
+              <thead><tr className="text-left text-xs text-muted-foreground border-b"><th className="py-1">Order</th><th>AWB</th><th className="text-right">COD</th></tr></thead>
+              <tbody>
+                {(r.orders || []).map((o) => (
+                  <tr key={o.id} className="border-b last:border-0">
+                    <td className="py-1.5"><Link className="text-blue-500 underline" to={`/orders/${o.id}`}>{o.order_number}</Link> <span className="text-xs text-muted-foreground">{o.customer}</span></td>
+                    <td className="font-mono text-xs">{o.awb}</td>
+                    <td className="text-right">{inr(o.amount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {!r.bank_confirmed && (
+              codFix[r.key] === undefined ? (
+                <div className="mt-2 text-xs">
+                  {!(r.orders || []).length && <span className="text-red-500 mr-2">Orders not matched ({r.orders_count || "?"} expected).</span>}
+                  <button className="text-muted-foreground underline" onClick={() => setCodFix((f) => ({ ...f, [r.key]: (r.orders || []).map((o) => o.order_number).join(", ") }))}>change orders</button>
+                </div>
+              ) : (
+                <div className="mt-2 flex items-center gap-1">
+                  <Input className="h-7 w-72" placeholder="CS-2139, CS-2094" value={codFix[r.key]} onChange={(e) => setCodFix((f) => ({ ...f, [r.key]: e.target.value }))} />
+                  <Button size="sm" className="h-7" variant="outline" onClick={() => codSetOrders(r)}>Save</Button>
+                  <Button size="sm" className="h-7" variant="ghost" onClick={() => setCodFix((f) => ({ ...f, [r.key]: undefined }))}>Cancel</Button>
+                </div>
+              )
+            )}
+          </div>
+        ))}
+
+        <div className="rounded-lg border p-4 bg-card text-card-foreground">
+          <div className="font-medium text-foreground mb-2">COD orders waiting for the courier to pay ({(cod.waiting || []).length})</div>
+          {(cod.waiting || []).length === 0 ? <div className="text-sm text-muted-foreground">None.</div> : (
+            <table className="w-full text-sm text-foreground">
+              <thead><tr className="text-left text-xs text-muted-foreground border-b"><th className="py-1">Order</th><th>Courier</th><th>AWB</th><th>Dispatched</th><th className="text-right">COD</th><th></th></tr></thead>
+              <tbody>
+                {cod.waiting.map((o) => (
+                  <tr key={o.id} className="border-b last:border-0">
+                    <td className="py-1.5"><Link className="text-blue-500 underline" to={`/orders/${o.id}`}>{o.order_number}</Link> <span className="text-xs text-muted-foreground">{o.customer}</span></td>
+                    <td className="text-xs">{o.courier}<div className="text-muted-foreground">{o.service}</div></td>
+                    <td className="font-mono text-xs">{o.awb}</td>
+                    <td className="text-xs">{day(o.dispatched_at)}</td>
+                    <td className="text-right">{inr(o.amount)}</td>
+                    <td className="text-right">
+                      {o.manual ? (
+                        <Button size="sm" className="h-7" variant="outline" disabled={busy === o.id}
+                          onClick={() => { const utr = window.prompt(`${o.order_number}: ${inr(o.amount)} found in the bank?\nUTR / reference (optional):`); if (utr !== null) codAction(`/orders/${o.id}/cod-received`, { utr }, "Marked received", o.id); }}>Received</Button>
+                      ) : <span className="text-xs text-muted-foreground">auto from {o.courier}</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        {(cod.manual || []).length > 0 && (
+          <div className="rounded-lg border p-4 bg-card text-card-foreground">
+            <div className="font-medium text-foreground mb-2">Marked received by hand (last 60 days)</div>
+            <table className="w-full text-sm text-foreground">
+              <tbody>
+                {cod.manual.map((o) => (
+                  <tr key={o.id} className="border-b last:border-0">
+                    <td className="py-1.5"><Link className="text-blue-500 underline" to={`/orders/${o.id}`}>{o.order_number}</Link> <span className="text-xs text-muted-foreground">{o.customer_name}</span></td>
+                    <td className="text-xs">{o.cod_received?.utr ? `UTR ${o.cod_received.utr}` : ""}</td>
+                    <td className="text-xs text-muted-foreground">{o.cod_received?.by} · {day(o.cod_received?.at)}</td>
+                    <td className="text-right">{inr(o.grand_total)}</td>
+                    <td className="text-right"><Button size="sm" className="h-7" variant="outline" disabled={busy === o.id}
+                      onClick={() => window.confirm(`Undo received for ${o.order_number}?`) && codAction(`/orders/${o.id}/cod-received`, { undo: true }, "Undone", o.id)}>Undo</Button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </>)}
     </div>
   );
 }

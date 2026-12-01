@@ -14902,6 +14902,10 @@ async def _cf_sync_loop():
                 await _cf_sync()
             except Exception as e:
                 logging.error(f"cashfree settlement sync: {e}")
+        try:
+            await _cod_sync()
+        except Exception as e:
+            logging.error(f"cod remittance sync: {e}")
         await asyncio.sleep(CF_SYNC_INTERVAL)
 
 
@@ -14918,11 +14922,21 @@ async def cf_settlements(refresh: bool = False, user=Depends(get_current_user)):
     info = None
     if refresh and _cf_configured():
         info = await _cf_sync()
+    if refresh:
+        await _cod_sync()
     items = await db.cf_settlements.find({}, {"_id": 0, "raw": 0}).sort("initiated_on", -1).to_list(200)
     pending_orders = await db.orders.count_documents({"website_order": True, "status": {"$ne": "cancelled"},
                                                       "payment_check_status": {"$in": ["pending", "pending_recheck"]},
-                                                      "cashfree_payment": {"$exists": False}})
-    return {"configured": _cf_configured(), "items": items, "sync": info, "awaiting_settlement": pending_orders}
+                                                      "cashfree_payment": {"$exists": False}, "is_cod": {"$ne": True},
+                                                      "mode_of_payment": {"$not": {"$regex": "cod", "$options": "i"}}})
+    remits = await db.cod_remittances.find({}, {"_id": 0}).sort("synced_at", -1).to_list(200)
+    remits.sort(key=lambda r: _cod_date_key(r.get("date")), reverse=True)
+    since = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
+    manual = await db.orders.find({"cod_received.key": "manual", "cod_received.at": {"$gte": since}},
+                                  {"_id": 0, "id": 1, "order_number": 1, "customer_name": 1, "grand_total": 1, "cod_received": 1}).to_list(100)
+    return {"configured": _cf_configured(), "items": items, "sync": info, "awaiting_settlement": pending_orders,
+            "cod": {"remittances": remits, "waiting": await _cod_waiting(), "manual": manual},
+            "pending": await _settlements_pending()}
 
 
 @api_router.post("/cashfree/settlements/{sid}/received")
@@ -14946,6 +14960,240 @@ async def cf_settlement_received(sid: str, user=Depends(get_current_user)):
     await db.cf_settlements.update_one({"cf_settlement_id": sid}, {"$set": {
         "bank_confirmed": True, "confirmed_by": user["name"], "confirmed_at": now}})
     return {"ok": True, "marked": marked}
+
+
+# ── Website COD remittances (Shipmozo, Shiprocket, Amazon Shipping) ───────────
+# Couriers pay COD back in batches ("remittances"). Shipmozo and Shiprocket report each
+# remittance (amount + bank UTR) but not which orders are in it, so orders are matched by
+# amount. Amazon Shipping has no remittance API: those orders are marked received by hand.
+COD_COURIERS = {"shipmozo_shipment": "Shipmozo", "shiprocket_shipment": "Shiprocket", "amazon_shipment": "Amazon Shipping"}
+
+
+def _cod_date_key(v) -> str:
+    for f in ("%d %b %Y", "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(str(v)[:19], f).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return str(v or "")
+
+
+def _cod_ship(o: dict):
+    for k, name in COD_COURIERS.items():
+        sh = o.get(k) or {}
+        if sh.get("is_cod") and (sh.get("awb") or sh.get("tracking_id") or sh.get("shipment_id")):
+            return k, name, sh
+    return None, None, None
+
+
+def _cod_amt(o: dict, sh: dict) -> float:
+    return _cf_num(sh.get("cod_amount") or o.get("cod_amount") or o.get("grand_total"))
+
+
+async def _cod_candidates(ship_key: str) -> list:
+    out = []
+    async for o in db.orders.find({f"{ship_key}.is_cod": True, "status": {"$ne": "cancelled"},
+                                   "cod_remit_key": {"$in": [None, ""]}, "payment_check_status": {"$ne": "received"}},
+                                  {"_id": 0, "id": 1, "order_number": 1, "customer_name": 1, "grand_total": 1, "cod_amount": 1,
+                                   "created_at": 1, ship_key: 1}).sort("created_at", 1).limit(60):
+        out.append(o)
+    return out
+
+
+def _cod_subset(cands: list, ship_key: str, total: float, count: int) -> list:
+    """Orders (count of them, if known) whose COD adds up to the remitted amount."""
+    import itertools
+    amts = [(o, _cod_amt(o, o.get(ship_key) or {})) for o in cands]
+    sizes = [count] if count else range(1, 6)
+    for n in sizes:
+        if n < 1 or n > len(amts):
+            continue
+        if n > 4 and len(amts) > 22:
+            continue
+        for combo in itertools.combinations(amts, n):
+            if abs(sum(a for _, a in combo) - total) <= 1.0:
+                return [o for o, _ in combo]
+    return []
+
+
+async def _cod_store(key: str, courier: str, ship_key: str, rid: str, date: str, gross: float, charges: float,
+                     net: float, utr: str, status: str, count: int):
+    prev = await db.cod_remittances.find_one({"key": key}, {"_id": 0})
+    doc = {"key": key, "courier": courier, "remit_id": rid, "date": date, "gross": gross, "charges": charges,
+           "amount": net, "utr": utr, "status": status, "orders_count": count,
+           "synced_at": datetime.now(timezone.utc).isoformat()}
+    if not prev or not prev.get("orders"):
+        picked = _cod_subset(await _cod_candidates(ship_key), ship_key, gross or net, count)
+        doc["orders"] = [{"id": o["id"], "order_number": o.get("order_number", ""), "customer": o.get("customer_name", ""),
+                          "amount": _cod_amt(o, o.get(ship_key) or {}),
+                          "awb": str((o.get(ship_key) or {}).get("awb") or (o.get(ship_key) or {}).get("tracking_id") or "")}
+                         for o in picked]
+        for o in picked:
+            await db.orders.update_one({"id": o["id"]}, {"$set": {"cod_remit_key": key}})
+    await db.cod_remittances.update_one({"key": key}, {"$set": doc, "$setOnInsert": {
+        "bank_confirmed": False, "created_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+
+
+async def _cod_sync() -> dict:
+    n = 0
+    try:
+        ok, d, msg = await _sm_call("GET", "/get-cod-remittance")
+        for r in (d if ok and isinstance(d, list) else []):
+            await _cod_store(f"shipmozo:{r.get('id')}", "Shipmozo", "shipmozo_shipment", str(r.get("id")),
+                             str(r.get("payment_date") or r.get("generated_date") or ""),
+                             _cf_num(r.get("generated_cod")), _cf_num(r.get("total_ecod_charge")) + _cf_num(r.get("wallet_used")),
+                             _cf_num(r.get("paid_cod") or r.get("net_payable_cod_amount")),
+                             str(r.get("bank_transaction_reference") or ""), str(r.get("payment_status") or ""),
+                             int(r.get("orders_count") or 0))
+            n += 1
+    except Exception as e:
+        logging.warning(f"shipmozo cod remittance: {e}")
+    try:
+        today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+        for back in (0, 1):
+            to = today - timedelta(days=30 * back)
+            fr = to - timedelta(days=29)
+            code, d = await _sr_call("GET", f"/account/details/remittance?from={fr.strftime('%Y-%b-%d')}&to={to.strftime('%Y-%b-%d')}")
+            for r in ((d or {}).get("data") or []) if code == 200 else []:
+                rid = str(r.get("id") or r.get("crf_id") or r.get("remittance_id") or "")
+                if not rid:
+                    continue
+                gross = _cf_num(r.get("cod_amount") or r.get("total_cod") or r.get("remittance_amount") or r.get("amount"))
+                net = _cf_num(r.get("remittance_amount") or r.get("net_amount") or r.get("amount") or gross)
+                await _cod_store(f"shiprocket:{rid}", "Shiprocket", "shiprocket_shipment", rid,
+                                 str(r.get("remittance_date") or r.get("date") or r.get("created_at") or ""),
+                                 gross, round(max(0.0, gross - net), 2), net,
+                                 str(r.get("utr") or r.get("utr_no") or r.get("bank_reference") or ""),
+                                 str(r.get("status") or ""), int(r.get("orders_count") or r.get("total_orders") or 0))
+                n += 1
+    except Exception as e:
+        logging.warning(f"shiprocket cod remittance: {e}")
+    return {"remittances": n}
+
+
+async def _cod_waiting() -> list:
+    """Dispatched website COD orders whose money is not in any remittance yet."""
+    out = []
+    async for o in db.orders.find({"website_order": True, "status": {"$ne": "cancelled"},
+                                   "payment_check_status": {"$ne": "received"}, "cod_remit_key": {"$in": [None, ""]},
+                                   "$or": [{f"{k}.is_cod": True} for k in COD_COURIERS]},
+                                  {"_id": 0}).sort("created_at", -1).limit(200):
+        k, name, sh = _cod_ship(o)
+        if not k:
+            continue
+        out.append({"id": o["id"], "order_number": o.get("order_number"), "customer": o.get("customer_name", ""),
+                    "courier": name, "service": sh.get("courier_name") or sh.get("service") or "",
+                    "awb": str(sh.get("awb") or sh.get("tracking_id") or ""), "amount": _cod_amt(o, sh),
+                    "status": o.get("status"), "dispatched_at": (o.get("dispatch") or {}).get("dispatched_at") or o.get("dispatched_at") or "",
+                    "manual": name == "Amazon Shipping"})
+    return out
+
+
+async def _cod_mark(order_ids: list, user: dict, key: str, utr: str = "") -> list:
+    now = datetime.now(timezone.utc).isoformat()
+    done = []
+    for oid in order_ids:
+        o = await db.orders.find_one({"id": oid}, {"_id": 0})
+        if not o or o.get("payment_check_status") == "received":
+            continue
+        gt = _cf_num(o.get("grand_total"))
+        await db.orders.update_one({"id": oid}, {"$set": {
+            "cod_received_prev": {k: o.get(k) for k in ("payment_status", "amount_paid", "balance_amount", "payment_check_status")},
+            "cod_received": {"key": key, "utr": utr, "by": user["name"], "at": now},
+            "payment_status": "full", "amount_paid": gt, "balance_amount": 0,
+            "payment_check_status": "received", "payment_checked_by": user["name"], "payment_checked_at": now, "updated_at": now}})
+        done.append(o.get("order_number"))
+    return done
+
+
+async def _cod_unmark(order_ids: list) -> list:
+    done = []
+    for oid in order_ids:
+        o = await db.orders.find_one({"id": oid}, {"_id": 0})
+        if not o or not o.get("cod_received"):
+            continue
+        prev = o.get("cod_received_prev") or {}
+        await db.orders.update_one({"id": oid}, {"$set": {
+            "payment_status": prev.get("payment_status") or "unpaid", "amount_paid": prev.get("amount_paid") or 0,
+            "balance_amount": prev.get("balance_amount") if prev.get("balance_amount") is not None else o.get("grand_total"),
+            "payment_check_status": prev.get("payment_check_status") or "pending", "payment_checked_by": "", "payment_checked_at": "",
+            "updated_at": datetime.now(timezone.utc).isoformat()}, "$unset": {"cod_received": "", "cod_received_prev": ""}})
+        done.append(o.get("order_number"))
+    return done
+
+
+@api_router.post("/cod-remittances/{key}/received")
+async def cod_remit_received(key: str, user=Depends(get_current_user)):
+    if user["role"] not in ["admin", "accounts"]:
+        raise HTTPException(status_code=403, detail="Accounts or admin only")
+    r = await db.cod_remittances.find_one({"key": key}, {"_id": 0})
+    if not r:
+        raise HTTPException(status_code=404, detail="Remittance not found")
+    marked = await _cod_mark([o["id"] for o in r.get("orders") or []], user, key, r.get("utr", ""))
+    await db.cod_remittances.update_one({"key": key}, {"$set": {"bank_confirmed": True, "confirmed_by": user["name"],
+                                                               "confirmed_at": datetime.now(timezone.utc).isoformat()}})
+    return {"ok": True, "marked": marked}
+
+
+@api_router.post("/cod-remittances/{key}/undo")
+async def cod_remit_undo(key: str, user=Depends(get_current_user)):
+    if user["role"] not in ["admin", "accounts"]:
+        raise HTTPException(status_code=403, detail="Accounts or admin only")
+    r = await db.cod_remittances.find_one({"key": key}, {"_id": 0})
+    if not r:
+        raise HTTPException(status_code=404, detail="Remittance not found")
+    undone = await _cod_unmark([o["id"] for o in r.get("orders") or []])
+    await db.cod_remittances.update_one({"key": key}, {"$set": {"bank_confirmed": False},
+                                                      "$unset": {"confirmed_by": "", "confirmed_at": ""}})
+    return {"ok": True, "undone": undone}
+
+
+@api_router.put("/cod-remittances/{key}/orders")
+async def cod_remit_set_orders(key: str, body: dict, user=Depends(get_current_user)):
+    """Fix the orders in a remittance: comma-separated order numbers."""
+    if user["role"] not in ["admin", "accounts"]:
+        raise HTTPException(status_code=403, detail="Accounts or admin only")
+    r = await db.cod_remittances.find_one({"key": key}, {"_id": 0})
+    if not r:
+        raise HTTPException(status_code=404, detail="Remittance not found")
+    if r.get("bank_confirmed"):
+        raise HTTPException(status_code=400, detail="Undo 'Found in bank' first")
+    nums = [x.strip().upper() for x in re.split(r"[,\s]+", str(body.get("order_numbers") or "")) if x.strip()]
+    orders = []
+    for num in nums:
+        o = await db.orders.find_one({"order_number": num}, {"_id": 0})
+        if not o:
+            raise HTTPException(status_code=404, detail=f"Order {num} not found")
+        k, _, sh = _cod_ship(o)
+        orders.append({"id": o["id"], "order_number": num, "customer": o.get("customer_name", ""),
+                       "amount": _cod_amt(o, sh or {}), "awb": str((sh or {}).get("awb") or (sh or {}).get("tracking_id") or "")})
+    await db.orders.update_many({"cod_remit_key": key}, {"$unset": {"cod_remit_key": ""}})
+    for o in orders:
+        await db.orders.update_one({"id": o["id"]}, {"$set": {"cod_remit_key": key}})
+    await db.cod_remittances.update_one({"key": key}, {"$set": {"orders": orders}})
+    return {"ok": True}
+
+
+@api_router.post("/orders/{order_id}/cod-received")
+async def cod_order_received(order_id: str, body: dict, user=Depends(get_current_user)):
+    """Manual: courier with no remittance API (Amazon Shipping) - money found in the bank."""
+    if user["role"] not in ["admin", "accounts"]:
+        raise HTTPException(status_code=403, detail="Accounts or admin only")
+    if body.get("undo"):
+        return {"ok": True, "undone": await _cod_unmark([order_id])}
+    return {"ok": True, "marked": await _cod_mark([order_id], user, "manual", str(body.get("utr") or "").strip())}
+
+
+async def _settlements_pending() -> int:
+    return (await db.cf_settlements.count_documents({"bank_confirmed": {"$ne": True}})
+            + await db.cod_remittances.count_documents({"bank_confirmed": {"$ne": True}, "utr": {"$nin": ["", None]}}))
+
+
+@api_router.get("/settlements/pending-count")
+async def settlements_pending_count(user=Depends(get_current_user)):
+    if user["role"] not in ["admin", "accounts"]:
+        return {"count": 0}
+    return {"count": await _settlements_pending()}
 
 
 async def _cf_undo(s: dict) -> list:
