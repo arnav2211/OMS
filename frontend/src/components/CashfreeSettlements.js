@@ -71,7 +71,7 @@ export default function CashfreeSettlements() {
 
   return (
     <div className="space-y-4">
-      <div className="rounded-md border bg-blue-50 p-3 text-sm text-blue-900">
+      <div className="rounded-md border border-blue-500/30 bg-blue-500/10 p-3 text-sm text-foreground">
         Website payments are collected by Cashfree and paid into the bank in batches, after Cashfree takes its fee.
         For each batch below, find the <b>bank amount</b> (with the UTR) in the bank statement, then click <b>Found in bank</b>.
         All orders in that batch become payment received.
@@ -97,14 +97,14 @@ export default function CashfreeSettlements() {
         const otherTotal = other.reduce((a, r) => a + Number(r.net || 0), 0);
         const unmatched = pays.filter((r) => !r.oms_order_id).length;
         return (
-          <div key={s.cf_settlement_id} className={`rounded-lg border p-4 ${s.bank_confirmed ? "bg-green-50/40" : "bg-white"}`}>
+          <div key={s.cf_settlement_id} className={`rounded-lg border p-4 bg-card text-card-foreground ${s.bank_confirmed ? "border-green-500/50" : ""}`}>
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <div className="text-xs uppercase tracking-wide text-muted-foreground flex items-center gap-1">
                   <Landmark className="w-3.5 h-3.5" /> Look for this credit in the bank
                 </div>
-                <div className="text-2xl font-bold">{inr(s.amount_settled)}</div>
-                <div className="text-sm">UTR <span className="font-mono font-medium">{s.utr || "—"}</span></div>
+                <div className="text-2xl font-bold text-foreground">{inr(s.amount_settled)}</div>
+                <div className="text-sm text-foreground">UTR <span className="font-mono font-medium select-all">{s.utr || "—"}</span></div>
                 <div className="text-xs text-muted-foreground">Credited {day(s.settled_on || s.initiated_on)}</div>
               </div>
               <div className="text-right space-y-2">
@@ -112,7 +112,7 @@ export default function CashfreeSettlements() {
                   <Badge className="bg-green-600"><CheckCircle className="w-3.5 h-3.5 mr-1" /> Received · {s.confirmed_by}</Badge>
                 ) : (
                   <>
-                    <Badge variant="outline" className="border-amber-500 text-amber-700"><Clock className="w-3.5 h-3.5 mr-1" /> Check bank</Badge>
+                    <Badge variant="outline" className="border-amber-500 text-amber-500"><Clock className="w-3.5 h-3.5 mr-1" /> Check bank</Badge>
                     <div>
                       <Button size="sm" onClick={() => received(s)} disabled={busy === s.cf_settlement_id}>
                         Found in bank: mark {pays.filter((r) => r.oms_order_id).length} order(s) received
@@ -124,13 +124,13 @@ export default function CashfreeSettlements() {
             </div>
 
             <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2 text-sm">
-              <div className="rounded bg-muted/50 p-2"><div className="text-xs text-muted-foreground">Customers paid</div><b>{inr(s.payment_amount)}</b></div>
-              <div className="rounded bg-muted/50 p-2"><div className="text-xs text-muted-foreground">Cashfree fee + GST</div><b className="text-red-600">− {inr(Number(s.service_charge) + Number(s.service_tax))}</b></div>
-              <div className="rounded bg-muted/50 p-2"><div className="text-xs text-muted-foreground">Shopify-plugin charges</div><b className="text-red-600">− {inr(Math.abs(s.adjustment || otherTotal))}</b></div>
-              <div className="rounded bg-muted/50 p-2"><div className="text-xs text-muted-foreground">Bank credit</div><b className="text-green-700">{inr(s.amount_settled)}</b></div>
+              <div className="rounded border bg-muted p-2 text-foreground"><div className="text-xs text-muted-foreground">Customers paid</div><b>{inr(s.payment_amount)}</b></div>
+              <div className="rounded border bg-muted p-2 text-foreground"><div className="text-xs text-muted-foreground">Cashfree fee + GST</div><b className="text-red-500">− {inr(Number(s.service_charge) + Number(s.service_tax))}</b></div>
+              <div className="rounded border bg-muted p-2 text-foreground"><div className="text-xs text-muted-foreground">Shopify-plugin charges</div><b className="text-red-500">− {inr(Math.abs(s.adjustment || otherTotal))}</b></div>
+              <div className="rounded border bg-muted p-2 text-foreground"><div className="text-xs text-muted-foreground">Bank credit</div><b className="text-green-500">{inr(s.amount_settled)}</b></div>
             </div>
 
-            <table className="mt-3 w-full text-sm">
+            <table className="mt-3 w-full text-sm text-foreground">
               <thead>
                 <tr className="text-left text-xs text-muted-foreground border-b">
                   <th className="py-1">Order</th><th>Paid on</th><th>Mode</th>
@@ -145,7 +145,7 @@ export default function CashfreeSettlements() {
                       <td className="py-1.5">
                         {r.oms_order_id && fix[key] === undefined ? (
                           <span className="flex items-center gap-2">
-                            <Link className="text-blue-600 underline" to={`/orders/${r.oms_order_id}`}>{r.oms_order_number}</Link>
+                            <Link className="text-blue-500 underline" to={`/orders/${r.oms_order_id}`}>{r.oms_order_number}</Link>
                             <span className="text-xs text-muted-foreground">{r.customer}</span>
                             {!s.bank_confirmed && <button className="text-xs text-muted-foreground underline" onClick={() => setFix((f) => ({ ...f, [key]: "" }))}>change</button>}
                           </span>
@@ -160,7 +160,7 @@ export default function CashfreeSettlements() {
                       <td className="text-xs">{day(r.time)}</td>
                       <td className="text-xs">{r.mode}</td>
                       <td className="text-right">{inr(r.amount)}</td>
-                      <td className="text-right text-red-600">− {inr(Number(r.fee) + Number(r.tax))}</td>
+                      <td className="text-right text-red-500">− {inr(Number(r.fee) + Number(r.tax))}</td>
                       <td className="text-right">{inr(r.net)}</td>
                     </tr>
                   );
@@ -168,12 +168,12 @@ export default function CashfreeSettlements() {
                 {other.length > 0 && (
                   <tr className="text-xs text-muted-foreground">
                     <td className="py-1.5" colSpan={5}>Cashfree Shopify-plugin charges + GST ({other.length} entries)</td>
-                    <td className="text-right text-red-600">− {inr(Math.abs(otherTotal))}</td>
+                    <td className="text-right text-red-500">− {inr(Math.abs(otherTotal))}</td>
                   </tr>
                 )}
               </tbody>
             </table>
-            {unmatched > 0 && <div className="mt-2 text-xs text-red-600">{unmatched} payment(s) not matched to an order. Type the order number and click Link.</div>}
+            {unmatched > 0 && <div className="mt-2 text-xs text-red-500">{unmatched} payment(s) not matched to an order. Type the order number and click Link.</div>}
           </div>
         );
       })}
