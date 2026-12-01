@@ -15,6 +15,7 @@ import { Upload, Trash2, FileText, CheckCircle, Clock, RefreshCw, AlertTriangle,
 import { Link } from "react-router-dom";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import TallyFetchDialog from "@/components/TallyFetchDialog";
+import CashfreeSettlements from "@/components/CashfreeSettlements";
 
 const PERIODS = [
   { value: "today", label: "Today" },
@@ -269,6 +270,7 @@ export default function AccountsDashboard() {
         <TabsList className="mb-4">
           <TabsTrigger value="invoices" data-testid="tab-invoices">Tax Invoices (GST Orders)</TabsTrigger>
           <TabsTrigger value="payment" data-testid="tab-payment">Payment Check (All Orders)</TabsTrigger>
+          <TabsTrigger value="cashfree" data-testid="tab-cashfree">Website Settlements (Cashfree)</TabsTrigger>
         </TabsList>
 
         {/* ── INVOICES TAB ─────────────────────────────────── */}
@@ -543,6 +545,9 @@ export default function AccountsDashboard() {
               </div>
             </CardContent>
           </Card>
+        </TabsContent>
+        <TabsContent value="cashfree">
+          {tab === "cashfree" && <CashfreeSettlements />}
         </TabsContent>
       </Tabs>
 

@@ -14731,6 +14731,240 @@ async def _start_shopify_fulfil():
     logging.info("Shopify fulfilment sweep " + ("on" if _shopify_configured() else "idle - not configured"))
 
 
+# ── Cashfree website settlements ─────────────────────────────────────────────
+# Website (Shopify) payments go through Cashfree, which pays them out to the bank
+# in batches ("settlements") after cutting its fee + GST. Accounts sees, per bank
+# credit: the UTR, the exact amount to find in the bank statement, which orders are
+# in it and what Cashfree kept - and marks all those orders received in one click.
+CF_APP_ID = os.environ.get("CASHFREE_APP_ID", "").strip()
+CF_SECRET = os.environ.get("CASHFREE_SECRET", "").strip()
+CF_BASE = "https://api.cashfree.com/pg"
+CF_SYNC_INTERVAL = 1800
+
+
+def _cf_configured() -> bool:
+    return bool(CF_APP_ID and CF_SECRET)
+
+
+async def _cf_post(path: str, body: dict) -> dict:
+    headers = {"x-client-id": CF_APP_ID, "x-client-secret": CF_SECRET,
+               "x-api-version": "2023-08-01", "Content-Type": "application/json", "Accept": "application/json"}
+    async with httpx.AsyncClient(timeout=40) as c:
+        r = await c.post(f"{CF_BASE}{path}", json=body, headers=headers)
+    if r.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"Cashfree {path}: {r.status_code} {r.text[:300]}")
+    return r.json()
+
+
+async def _cf_paged(path: str, filters: dict, limit: int = 100, max_pages: int = 20) -> list:
+    out, cursor = [], None
+    for _ in range(max_pages):
+        d = await _cf_post(path, {"pagination": {"limit": limit, "cursor": cursor}, "filters": filters})
+        rows = d.get("data") if isinstance(d, dict) else d
+        out.extend(rows or [])
+        cursor = d.get("cursor") if isinstance(d, dict) else None
+        if not cursor or not rows:
+            break
+    return out
+
+
+def _cf_num(v) -> float:
+    try:
+        return round(float(v or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _cf_phone(v) -> str:
+    p = re.sub(r"\D", "", str(v or ""))[-10:]
+    return "" if len(set(p)) <= 1 else p        # Shopify sends Cashfree a dummy 9999999999
+
+
+async def _cf_match_order(amount: float, phone: str, when: str, taken: set) -> Optional[dict]:
+    """Cashfree's order id is a Shopify checkout session, not our order - match the website
+    order on amount, then phone, then the nearest creation time."""
+    try:
+        t = datetime.fromisoformat(str(when).replace("Z", "+00:00").replace(" ", "T"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    except Exception:
+        t = datetime.now(timezone.utc)
+    lo, hi = (t - timedelta(days=4)).isoformat(), (t + timedelta(days=4)).isoformat()
+    cands = []
+    async for o in db.orders.find({"website_order": True, "status": {"$ne": "cancelled"},
+                                   "grand_total": {"$gte": amount - 1.01, "$lte": amount + 1.01},
+                                   "created_at": {"$gte": lo, "$lte": hi}},
+                                  {"_id": 0, "id": 1, "order_number": 1, "customer_name": 1, "phone": 1,
+                                   "customer_phone": 1, "created_at": 1, "grand_total": 1}):
+        if o["id"] in taken:
+            continue
+        cands.append(o)
+    if not cands:
+        return None
+    if phone:
+        same = [o for o in cands if phone in (_cf_phone(o.get("phone")), _cf_phone(o.get("customer_phone")))]
+        if same:
+            cands = same
+    def gap(o):
+        try:
+            return abs((datetime.fromisoformat(o["created_at"]) - t).total_seconds())
+        except Exception:
+            return 1e12
+    return sorted(cands, key=gap)[0]
+
+
+async def _cf_sync(days: int = 45) -> dict:
+    """Pull settlements of the last `days` days and their per-payment breakdown."""
+    if not _cf_configured():
+        return {"ok": False, "detail": "Cashfree keys not set"}
+    now = datetime.now(timezone.utc)
+    sets = await _cf_paged("/settlements", {"start_date": (now - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00Z"),
+                                            "end_date": now.strftime("%Y-%m-%dT23:59:59Z")}, limit=50)
+    new = 0
+    for s in sets:
+        sid = str(s.get("cf_settlement_id") or s.get("settlement_id") or "")
+        if not sid:
+            continue
+        prev = await db.cf_settlements.find_one({"cf_settlement_id": sid}, {"_id": 0})
+        doc = {
+            "cf_settlement_id": sid,
+            "utr": str(s.get("settlement_utr") or s.get("utr") or ""),
+            "amount_settled": _cf_num(s.get("amount_settled") if s.get("amount_settled") is not None else s.get("settlement_amount")),
+            "payment_amount": _cf_num(s.get("payment_amount")),
+            "service_charge": _cf_num(s.get("service_charge")),
+            "service_tax": _cf_num(s.get("service_tax")),
+            "adjustment": _cf_num(s.get("adjustment")),
+            "status": str(s.get("status") or ""),
+            "initiated_on": str(s.get("settlement_initiated_on") or ""),
+            "settled_on": str(s.get("settlement_date") or ""),
+            "period_from": str(s.get("payment_from") or ""),
+            "period_till": str(s.get("payment_till") or ""),
+            "remarks": str(s.get("remarks") or ""),
+            "raw": s, "synced_at": now.isoformat(),
+        }
+        if not prev or not prev.get("rows"):
+            rows, taken = [], set()
+            try:
+                recon = await _cf_paged("/settlement/recon", {"cf_settlement_ids": [int(sid) if sid.isdigit() else sid]})
+            except Exception as e:
+                logging.warning(f"cashfree recon {sid}: {e}")
+                recon = []
+            for r in recon:
+                amt = _cf_num(r.get("event_amount") or r.get("payment_amount") or r.get("order_amount"))
+                fee = _cf_num(r.get("payment_service_charge") or r.get("service_charge"))
+                tax = _cf_num(r.get("payment_service_tax") or r.get("service_tax"))
+                kind = str(r.get("event_type") or "PAYMENT").upper()
+                row = {"type": kind, "cf_order_id": str(r.get("order_id") or ""),
+                       "cf_payment_id": str(r.get("cf_payment_id") or r.get("event_id") or ""), "bank_ref": str(r.get("payment_utr") or ""),
+                       "amount": amt, "fee": fee, "tax": tax,
+                       "net": _cf_num(r.get("event_settlement_amount") or r.get("settlement_amount")) or round(amt - fee - tax, 2),
+                       "time": str(r.get("event_time") or r.get("payment_time") or ""),
+                       "customer": str(r.get("customer_name") or ""), "phone": _cf_phone(r.get("customer_phone")),
+                       "mode": str(r.get("payment_group") or r.get("payment_mode") or ""),
+                       "oms_order_id": "", "oms_order_number": ""}
+                if kind != "PAYMENT":
+                    rem = str(r.get("adjustment_remarks") or r.get("remarks") or "").strip(" |")
+                    row["label"] = {"ECOM_SVC_CHARGE": "Cashfree Shopify-plugin charge",
+                                    "ECOM_SVC_TAX": "GST on Shopify-plugin charge"}.get(rem, rem or kind.replace("_", " ").title())
+                    if str(r.get("sale_type") or "").upper() == "DEBIT" or kind == "REFUND":
+                        row["net"] = -abs(row["net"])
+                if kind == "PAYMENT" and amt > 0:
+                    o = await _cf_match_order(amt, row["phone"], row["time"], taken)
+                    if o:
+                        taken.add(o["id"])
+                        row.update(oms_order_id=o["id"], oms_order_number=o.get("order_number", ""),
+                                   customer=row["customer"] or o.get("customer_name", ""))
+                rows.append(row)
+            doc["rows"] = rows
+            if not doc["service_charge"] and rows:
+                doc["service_charge"] = round(sum(r["fee"] for r in rows), 2)
+                doc["service_tax"] = round(sum(r["tax"] for r in rows), 2)
+            if not doc["payment_amount"] and rows:
+                doc["payment_amount"] = round(sum(r["amount"] for r in rows if r["type"] == "PAYMENT"), 2)
+            new += 1
+        await db.cf_settlements.update_one({"cf_settlement_id": sid}, {"$set": doc,
+                                           "$setOnInsert": {"bank_confirmed": False, "created_at": now.isoformat()}}, upsert=True)
+        full = await db.cf_settlements.find_one({"cf_settlement_id": sid}, {"_id": 0})
+        for r in full.get("rows") or []:
+            if r.get("oms_order_id"):
+                await db.orders.update_one({"id": r["oms_order_id"]}, {"$set": {"cashfree_payment": {
+                    "amount": r["amount"], "fee": round(r["fee"] + r["tax"], 2), "net": r["net"],
+                    "settlement_id": sid, "utr": full.get("utr", ""), "settled_on": full.get("settled_on") or full.get("initiated_on", ""),
+                    "bank_amount": full.get("amount_settled"), "bank_confirmed": bool(full.get("bank_confirmed"))}}})
+    return {"ok": True, "settlements": len(sets), "new": new}
+
+
+async def _cf_sync_loop():
+    await asyncio.sleep(120)
+    while True:
+        if _cf_configured():
+            try:
+                await _cf_sync()
+            except Exception as e:
+                logging.error(f"cashfree settlement sync: {e}")
+        await asyncio.sleep(CF_SYNC_INTERVAL)
+
+
+@app.on_event("startup")
+async def _start_cf_sync():
+    asyncio.create_task(_cf_sync_loop())
+    logging.info("Cashfree settlement sync " + ("on" if _cf_configured() else "idle - keys not set"))
+
+
+@api_router.get("/cashfree/settlements")
+async def cf_settlements(refresh: bool = False, user=Depends(get_current_user)):
+    if user["role"] not in ["admin", "accounts"]:
+        raise HTTPException(status_code=403, detail="Accounts or admin only")
+    info = None
+    if refresh and _cf_configured():
+        info = await _cf_sync()
+    items = await db.cf_settlements.find({}, {"_id": 0, "raw": 0}).sort("initiated_on", -1).to_list(200)
+    pending_orders = await db.orders.count_documents({"website_order": True, "status": {"$ne": "cancelled"},
+                                                      "payment_check_status": {"$in": ["pending", "pending_recheck"]},
+                                                      "cashfree_payment": {"$exists": False}})
+    return {"configured": _cf_configured(), "items": items, "sync": info, "awaiting_settlement": pending_orders}
+
+
+@api_router.post("/cashfree/settlements/{sid}/received")
+async def cf_settlement_received(sid: str, user=Depends(get_current_user)):
+    """Accounts found this credit in the bank: settlement confirmed and its orders marked payment received."""
+    if user["role"] not in ["admin", "accounts"]:
+        raise HTTPException(status_code=403, detail="Accounts or admin only")
+    s = await db.cf_settlements.find_one({"cf_settlement_id": sid}, {"_id": 0})
+    if not s:
+        raise HTTPException(status_code=404, detail="Settlement not found")
+    now = datetime.now(timezone.utc).isoformat()
+    marked = []
+    for r in s.get("rows") or []:
+        if r.get("oms_order_id"):
+            res = await db.orders.update_one({"id": r["oms_order_id"], "payment_check_status": {"$ne": "received"}}, {"$set": {
+                "payment_check_status": "received", "payment_checked_by": user["name"], "payment_checked_at": now,
+                "cashfree_payment.bank_confirmed": True, "updated_at": now}})
+            await db.orders.update_one({"id": r["oms_order_id"]}, {"$set": {"cashfree_payment.bank_confirmed": True}})
+            if res.modified_count:
+                marked.append(r.get("oms_order_number"))
+    await db.cf_settlements.update_one({"cf_settlement_id": sid}, {"$set": {
+        "bank_confirmed": True, "confirmed_by": user["name"], "confirmed_at": now}})
+    return {"ok": True, "marked": marked}
+
+
+@api_router.put("/cashfree/settlements/{sid}/rows/{idx}")
+async def cf_settlement_link(sid: str, idx: int, body: dict, user=Depends(get_current_user)):
+    """Fix a payment that was matched to the wrong (or no) order: give the order number."""
+    if user["role"] not in ["admin", "accounts"]:
+        raise HTTPException(status_code=403, detail="Accounts or admin only")
+    s = await db.cf_settlements.find_one({"cf_settlement_id": sid}, {"_id": 0})
+    if not s or idx < 0 or idx >= len(s.get("rows") or []):
+        raise HTTPException(status_code=404, detail="Payment not found")
+    num = str(body.get("order_number") or "").strip().upper()
+    o = await db.orders.find_one({"order_number": num}, {"_id": 0, "id": 1, "order_number": 1}) if num else None
+    if num and not o:
+        raise HTTPException(status_code=404, detail=f"Order {num} not found")
+    await db.cf_settlements.update_one({"cf_settlement_id": sid}, {"$set": {
+        f"rows.{idx}.oms_order_id": o["id"] if o else "", f"rows.{idx}.oms_order_number": o["order_number"] if o else ""}})
+    return await db.cf_settlements.find_one({"cf_settlement_id": sid}, {"_id": 0, "raw": 0})
+
+
 @api_router.post("/orders/{order_id}/shopify-fulfill")
 async def shopify_fulfill_now(order_id: str, user=Depends(get_current_user)):
     if user["role"] not in ("admin", "dispatch", "accounts"):
