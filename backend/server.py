@@ -14990,10 +14990,10 @@ def _cod_amt(o: dict, sh: dict) -> float:
     return _cf_num(sh.get("cod_amount") or o.get("cod_amount") or o.get("grand_total"))
 
 
-async def _cod_candidates(ship_key: str) -> list:
+async def _cod_candidates(ship_key: str, key: str = "") -> list:
     out = []
     async for o in db.orders.find({f"{ship_key}.is_cod": True, "status": {"$ne": "cancelled"},
-                                   "cod_remit_key": {"$in": [None, ""]}, "payment_check_status": {"$ne": "received"}},
+                                   "cod_remit_key": {"$in": [None, "", key]}, "payment_check_status": {"$ne": "received"}},
                                   {"_id": 0, "id": 1, "order_number": 1, "customer_name": 1, "grand_total": 1, "cod_amount": 1,
                                    "created_at": 1, ship_key: 1}).sort("created_at", 1).limit(60):
         out.append(o)
@@ -15023,7 +15023,7 @@ async def _cod_store(key: str, courier: str, ship_key: str, rid: str, date: str,
            "amount": net, "utr": utr, "status": status, "orders_count": count,
            "synced_at": datetime.now(timezone.utc).isoformat()}
     if not prev or not prev.get("orders"):
-        picked = _cod_subset(await _cod_candidates(ship_key), ship_key, gross or net, count)
+        picked = _cod_subset(await _cod_candidates(ship_key, key), ship_key, gross or net, count)
         doc["orders"] = [{"id": o["id"], "order_number": o.get("order_number", ""), "customer": o.get("customer_name", ""),
                           "amount": _cod_amt(o, o.get(ship_key) or {}),
                           "awb": str((o.get(ship_key) or {}).get("awb") or (o.get(ship_key) or {}).get("tracking_id") or "")}
