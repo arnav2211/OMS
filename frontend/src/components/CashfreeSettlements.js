@@ -51,6 +51,22 @@ export default function CashfreeSettlements() {
     }
   };
 
+  const undo = async (s) => {
+    if (!window.confirm(`Undo "Found in bank" for ${inr(s.amount_settled)} (UTR ${s.utr})?
+
+Its orders go back to payment pending.`)) return;
+    setBusy(s.cf_settlement_id);
+    try {
+      const r = await api.post(`/cashfree/settlements/${s.cf_settlement_id}/undo`);
+      toast.success(`Undone${r.data.undone?.length ? ": " + r.data.undone.join(", ") + " back to pending" : ""}`);
+      load(false);
+    } catch (e) {
+      toast.error(e.response?.data?.detail || "Failed");
+    } finally {
+      setBusy("");
+    }
+  };
+
   const relink = async (s, idx) => {
     const key = `${s.cf_settlement_id}-${idx}`;
     try {
@@ -109,7 +125,12 @@ export default function CashfreeSettlements() {
               </div>
               <div className="text-right space-y-2">
                 {s.bank_confirmed ? (
+                  <>
                   <Badge className="bg-green-600"><CheckCircle className="w-3.5 h-3.5 mr-1" /> Received · {s.confirmed_by}</Badge>
+                    <div>
+                      <Button size="sm" variant="outline" onClick={() => undo(s)} disabled={busy === s.cf_settlement_id}>Undo</Button>
+                    </div>
+                  </>
                 ) : (
                   <>
                     <Badge variant="outline" className="border-amber-500 text-amber-500"><Clock className="w-3.5 h-3.5 mr-1" /> Check bank</Badge>

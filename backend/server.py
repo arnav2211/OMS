@@ -14948,6 +14948,35 @@ async def cf_settlement_received(sid: str, user=Depends(get_current_user)):
     return {"ok": True, "marked": marked}
 
 
+async def _cf_undo(s: dict) -> list:
+    """Reverse "Found in bank": only orders that this confirmation marked (same timestamp) go back to pending."""
+    at = s.get("confirmed_at") or ""
+    undone = []
+    for r in s.get("rows") or []:
+        if not r.get("oms_order_id"):
+            continue
+        await db.orders.update_one({"id": r["oms_order_id"]}, {"$set": {"cashfree_payment.bank_confirmed": False}})
+        if at:
+            res = await db.orders.update_one({"id": r["oms_order_id"], "payment_check_status": "received", "payment_checked_at": at},
+                                             {"$set": {"payment_check_status": "pending", "payment_checked_by": "",
+                                                       "payment_checked_at": "", "updated_at": datetime.now(timezone.utc).isoformat()}})
+            if res.modified_count:
+                undone.append(r.get("oms_order_number"))
+    await db.cf_settlements.update_one({"cf_settlement_id": s["cf_settlement_id"]}, {
+        "$set": {"bank_confirmed": False}, "$unset": {"confirmed_by": "", "confirmed_at": ""}})
+    return undone
+
+
+@api_router.post("/cashfree/settlements/{sid}/undo")
+async def cf_settlement_undo(sid: str, user=Depends(get_current_user)):
+    if user["role"] not in ["admin", "accounts"]:
+        raise HTTPException(status_code=403, detail="Accounts or admin only")
+    s = await db.cf_settlements.find_one({"cf_settlement_id": sid}, {"_id": 0})
+    if not s:
+        raise HTTPException(status_code=404, detail="Settlement not found")
+    return {"ok": True, "undone": await _cf_undo(s)}
+
+
 @api_router.put("/cashfree/settlements/{sid}/rows/{idx}")
 async def cf_settlement_link(sid: str, idx: int, body: dict, user=Depends(get_current_user)):
     """Fix a payment that was matched to the wrong (or no) order: give the order number."""
