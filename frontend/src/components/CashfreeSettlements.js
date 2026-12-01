@@ -243,7 +243,8 @@ Its orders go back to payment pending.`)) return;
         <div className="rounded-md border border-blue-500/30 bg-blue-500/10 p-3 text-sm text-foreground">
           For COD website orders, the courier collects the cash and sends it to the bank in batches (remittances).
           Find the <b>amount</b> with its <b>UTR</b> in the bank statement, then click <b>Found in bank</b>.
-          Amazon Shipping has no remittance feed: when its money arrives, mark that order received below.
+          Nothing is marked received automatically: an order counts as received only after someone confirms the money in the bank.
+          Shipmozo and Shiprocket payouts appear here as soon as the courier pays. Amazon Shipping sends no payout data, so mark those orders yourself when the money arrives.
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant={show === "pending" ? "default" : "outline"} onClick={() => setShow("pending")}>To check ({codPending})</Button>
@@ -325,10 +326,11 @@ Its orders go back to payment pending.`)) return;
                     <td className="text-xs">{day(o.dispatched_at)}</td>
                     <td className="text-right">{inr(o.amount)}</td>
                     <td className="text-right">
-                      {o.manual ? (
+                      {!o.manual && <div className="text-[11px] text-amber-500">{o.courier} has not paid this yet</div>}
+                      {(
                         <Button size="sm" className="h-7" variant="outline" disabled={busy === o.id}
-                          onClick={() => { const utr = window.prompt(`${o.order_number}: ${inr(o.amount)} found in the bank?\nUTR / reference (optional):`); if (utr !== null) codAction(`/orders/${o.id}/cod-received`, { utr }, "Marked received", o.id); }}>Received</Button>
-                      ) : <span className="text-xs text-muted-foreground">auto from {o.courier}</span>}
+                          onClick={() => { const utr = window.prompt(`${o.order_number}: ${inr(o.amount)} found in the bank?\nUTR / reference (optional):`); if (utr !== null) codAction(`/orders/${o.id}/cod-received`, { utr }, "Marked received", o.id); }}>Mark received</Button>
+                      )}
                     </td>
                   </tr>
                 ))}
