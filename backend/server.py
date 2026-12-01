@@ -10657,7 +10657,9 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
         # Shipmozo's rate list includes couriers that then refuse the pincode on assign
         # (CS-2062: "XpressBees 0.5 Kg" for 144001). Take the next cheapest instead of stopping.
         for alt in [c for c in couriers if c is not first][:4]:
-            if ok or not re.search(r"servic|pincode", msg or "", re.I):
+            # ...and couriers Shipmozo cannot book over the API at all (CS-2245: Ekart Heavy MPS
+            # always "Shipment already present", even on a fresh order).
+            if ok or not re.search(r"servic|pincode|already present", msg or "", re.I):
                 break
             logging.warning(f"shipmozo assign {ref} ({sm_oid}): {chosen['name']} refused ({msg}), trying {alt['name']}")
             chosen = alt
@@ -10666,7 +10668,7 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
             logging.warning(f"shipmozo assign {ref} ({sm_oid}): {msg}")
             raise HTTPException(status_code=400, detail=f"Shipmozo could not assign {chosen['name']}: {msg}")
         if chosen is not first:
-            pickup_switch = f"{first['name']} does not serve this pincode, booked {chosen['name']} instead"
+            pickup_switch = f"{first['name']} refused by Shipmozo, booked {chosen['name']} instead"
         courier_label = (data or {}).get("courier") or chosen["name"]
         awb, lr, pickup_note = _sm_find(data, "awb_number", "awb"), "", ""
         if chosen is not first:
