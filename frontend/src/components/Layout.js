@@ -18,6 +18,7 @@ import api from "@/lib/api";
 import { toast } from "sonner";
 import { AlertListener } from "@/components/AlertListener";
 import WorkingNowBar from "@/components/WorkingNowBar";
+import MissedPunchBanner from "@/components/MissedPunchBanner";
 
 const NAV_ITEMS = {
   telecaller: [
@@ -379,6 +380,9 @@ export default function Layout({ children }) {
             </DropdownMenuContent>
           </DropdownMenu>
         </header>
+
+        {/* Media / packing staff have no CRM account: their missed punch-outs show here */}
+        <MissedPunchBanner />
 
         {/* Packing login: running work with a DONE on each, on every page */}
         <WorkingNowBar />
