@@ -10,7 +10,7 @@ const fmtDay = (d) => new Date(d + "T00:00:00").toLocaleDateString("en-IN", { we
 
 export default function MissedPunchBanner() {
   const { user } = useAuth();
-  const show = ["media", "packaging", "admin"].includes(user?.role);
+  const show = ["media", "packaging"].includes(user?.role);   // not admin: only the team's own login
   const [people, setPeople] = useState([]);
 
   useEffect(() => {
