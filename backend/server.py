@@ -771,7 +771,7 @@ MEDIA_ALLOWED_PREFIXES = (
 MEDIA_READ_PREFIXES = ("/api/orders", "/api/settings", "/api/packaging-staff", "/api/work/packed-by",
                        "/api/courier-options", "/api/dtdc/track/", "/api/courier-expenses")
 MEDIA_WRITE_RE = re.compile(r"^/api/(orders/[^/]+/dispatch|upload|scan-barcode|slip-orientation|uploads/rotate"
-                            r"|courier-expenses/personal(/[^/]+)?)$")
+                            r"|courier-expenses/personal(/[^/]+)?|courier-expenses/fuel-surcharges|orders/[^/]+/flags)$")
 
 
 def _media_may(method: str, path: str) -> bool:
@@ -779,7 +779,8 @@ def _media_may(method: str, path: str) -> bool:
         return True
     if method in ("GET", "HEAD") and any(path.startswith(p) for p in MEDIA_READ_PREFIXES):
         return True
-    if method == "DELETE" and path.startswith("/api/courier-expenses/personal/"):
+    if method == "DELETE" and path.startswith(("/api/courier-expenses/personal/",
+                                               "/api/courier-expenses/fuel-surcharges/")):
         return True
     return method in ("PUT", "POST") and bool(MEDIA_WRITE_RE.match(path))
 
@@ -8994,7 +8995,7 @@ class OrderFlagsRequest(BaseModel):
 async def set_order_flags(order_id: str, req: OrderFlagsRequest, user=Depends(get_current_user)):
     """Consignment issue flags — damaged and/or RTO — so accounts can raise them
     with the courier. Either, both, or neither (clearing the flags)."""
-    if user["role"] not in ["admin", "accounts", "dispatch", "packaging"]:
+    if user["role"] not in ["admin", "accounts", "dispatch", "packaging", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     order = await db.orders.find_one({"id": order_id}, {"_id": 0})
     if not order:
@@ -9169,7 +9170,9 @@ async def list_fuel_surcharges(user=Depends(get_current_user)):
 
 
 @api_router.post("/courier-expenses/fuel-surcharges")
-async def add_fuel_surcharge(body: dict, admin=Depends(require_admin)):
+async def add_fuel_surcharge(body: dict, admin=Depends(get_current_user)):
+    if admin["role"] not in ("admin", "media"):
+        raise HTTPException(status_code=403, detail="Not authorized")
     from_date = str(body.get("from_date") or "")[:10]
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", from_date):
         raise HTTPException(status_code=400, detail="from_date must be YYYY-MM-DD")
@@ -9187,7 +9190,9 @@ async def add_fuel_surcharge(body: dict, admin=Depends(require_admin)):
 
 
 @api_router.delete("/courier-expenses/fuel-surcharges/{surcharge_id}")
-async def delete_fuel_surcharge(surcharge_id: str, admin=Depends(require_admin)):
+async def delete_fuel_surcharge(surcharge_id: str, admin=Depends(get_current_user)):
+    if admin["role"] not in ("admin", "media"):
+        raise HTTPException(status_code=403, detail="Not authorized")
     res = await db.fuel_surcharges.delete_one({"id": surcharge_id})
     if res.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Not found")
@@ -9567,7 +9572,7 @@ async def edit_personal_parcel(pid: str, body: dict, user=Depends(get_current_us
     old = await db.personal_parcels.find_one({"id": pid, "deleted": {"$ne": True}}, {"_id": 0})
     if not old:
         raise HTTPException(status_code=404, detail="Not found")
-    if user["role"] != "admin" and old.get("created_by_id") != user["id"]:
+    if user["role"] not in ("admin", "media") and old.get("created_by_id") != user["id"]:
         raise HTTPException(status_code=403, detail="Only the person who added it, or admin, can change it")
     doc = _clean_personal_parcel(body)
     doc.update({"updated_by": user["name"], "updated_at": datetime.now(timezone.utc).isoformat()})
@@ -9583,7 +9588,7 @@ async def delete_personal_parcel(pid: str, user=Depends(get_current_user)):
     old = await db.personal_parcels.find_one({"id": pid, "deleted": {"$ne": True}}, {"_id": 0})
     if not old:
         raise HTTPException(status_code=404, detail="Not found")
-    if user["role"] != "admin" and old.get("created_by_id") != user["id"]:
+    if user["role"] not in ("admin", "media") and old.get("created_by_id") != user["id"]:
         raise HTTPException(status_code=403, detail="Only the person who added it, or admin, can remove it")
     await db.personal_parcels.update_one({"id": pid}, {"$set": {
         "deleted": True, "deleted_by": user["name"], "deleted_at": datetime.now(timezone.utc).isoformat()}})

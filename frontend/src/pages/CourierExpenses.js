@@ -33,8 +33,8 @@ const monthOptions = () => {
 
 export default function CourierExpenses() {
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin";
-  const canFlag = ["admin", "accounts", "dispatch", "packaging"].includes(user?.role);
+  const isAdmin = ["admin", "media"].includes(user?.role);
+  const canFlag = ["admin", "accounts", "dispatch", "packaging", "media"].includes(user?.role);
   const months = monthOptions();
   const [mode, setMode] = useState("month");
   const [monthIdx, setMonthIdx] = useState(0);
