@@ -14,7 +14,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Loader2, RefreshCw, Fuel, IndianRupee, Package, Plus, Trash2, Download, AlertTriangle, RotateCcw } from "lucide-react";
+import { Loader2, RefreshCw, Fuel, IndianRupee, Package, Plus, Trash2, Download, AlertTriangle, RotateCcw, Gift, Pencil } from "lucide-react";
 
 const money = (n) => (n == null ? "—" : `₹${Number(n).toFixed(2)}`);
 const monthOptions = () => {
@@ -34,6 +34,7 @@ const monthOptions = () => {
 export default function CourierExpenses() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
+  const canFlag = ["admin", "accounts", "dispatch", "packaging"].includes(user?.role);
   const months = monthOptions();
   const [mode, setMode] = useState("month");
   const [monthIdx, setMonthIdx] = useState(0);
@@ -49,6 +50,45 @@ export default function CourierExpenses() {
   const [flagRto, setFlagRto] = useState(false);
   const [flagNote, setFlagNote] = useState("");
   const [busy, setBusy] = useState({});
+
+  // personal parcels (gifts to friends / relatives: not orders, still a courier cost)
+  const today = () => new Date().toLocaleDateString("en-CA");
+  const [pp, setPp] = useState(null);          // form values when the dialog is open
+  const [ppId, setPpId] = useState(null);      // editing an existing one
+  const [ppSaving, setPpSaving] = useState(false);
+  const openPersonal = (r) => {
+    if (r) {
+      const known = ["DTDC", "Anjani"].includes(r.courier);
+      setPpId(r.personal_id);
+      setPp({ date: r.date || today(), courier: known ? r.courier : "Other", other: known ? "" : r.courier,
+              recipient: r.customer_name || "", pincode: r.pincode || "", weight_kg: r.weight_kg || "",
+              docket_no: r.docket_no || "", amount: r.amount_typed ? String(r.total) : "", note: r.issue_note || "" });
+    } else {
+      setPpId(null);
+      setPp({ ...{ date: "", courier: "DTDC", other: "", recipient: "", pincode: "", weight_kg: "", docket_no: "", amount: "", note: "" }, date: today() });
+    }
+  };
+  const savePersonal = async () => {
+    const body = { ...pp, courier: pp.courier === "Other" ? pp.other.trim() : pp.courier };
+    if (!body.courier) return toast.error("Type the courier name");
+    setPpSaving(true);
+    try {
+      if (ppId) await api.put(`/courier-expenses/personal/${ppId}`, body);
+      else await api.post("/courier-expenses/personal", body);
+      toast.success(ppId ? "Personal parcel updated" : "Personal parcel added");
+      setPp(null); setPpId(null);
+      load();
+    } catch (err) {
+      toast.error(err.response?.data?.detail || "Failed to save");
+    } finally { setPpSaving(false); }
+  };
+  const removePersonal = async (r) => {
+    if (!window.confirm(`Remove the personal parcel to ${r.customer_name} (${money(r.total)})?`)) return;
+    try {
+      await api.delete(`/courier-expenses/personal/${r.personal_id}`);
+      toast.success("Removed"); load();
+    } catch (err) { toast.error(err.response?.data?.detail || "Failed"); }
+  };
 
   // fuel surcharge editor
   const [showFuel, setShowFuel] = useState(false);
@@ -127,11 +167,11 @@ export default function CourierExpenses() {
     if (!data?.rows?.length) return toast.error("Nothing to export");
     const head = ["Date", "Order", "Customer", "Docket", "Courier", "Service", "Zone", "Weight(kg)",
                   "BilledWeight(kg)", "Rate/kg", "Boxes", "Base", "Fuel%", "Fuel", "Base+Fuel",
-                  "GST", "Total", "Damaged", "RTO"];
+                  "GST", "Total", "Damaged", "RTO", "Personal"];
     const lines = [head.join(",")].concat(data.rows.map(r => [
       r.date, r.order_number, `"${(r.customer_name || "").replace(/"/g, "'")}"`, r.docket_no || "", r.courier,
       r.service || "", r.zone || "", r.weight_kg, r.chargeable_weight_kg || "", r.rate_per_kg || "", r.num_boxes,
-      r.base, r.fuel_percent, r.fuel, r.base_plus_fuel, r.gst, r.total, r.damaged ? "YES" : "", r.rto ? "YES" : "",
+      r.base, r.fuel_percent, r.fuel, r.base_plus_fuel, r.gst, r.total, r.damaged ? "YES" : "", r.rto ? "YES" : "", r.personal ? "YES" : "",
     ].join(",")));
     const blob = new Blob([lines.join("\n")], { type: "text/csv" });
     const a = document.createElement("a");
@@ -148,10 +188,13 @@ export default function CourierExpenses() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Courier Expenses</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            What we owe DTDC and Anjani, from 01 Aug 2026 onwards
+            What we owe DTDC and Anjani, from 01 Aug 2026 onwards, including personal parcels (not orders)
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 flex-wrap">
+          <Button size="sm" onClick={() => openPersonal(null)} data-testid="personal-add">
+            <Gift className="w-4 h-4 mr-1" /> Add personal parcel
+          </Button>
           <Button variant="outline" size="sm" onClick={() => setShowFuel(true)} data-testid="fuel-btn">
             <Fuel className="w-4 h-4 mr-1" /> Fuel Surcharge
           </Button>
@@ -256,6 +299,12 @@ export default function CourierExpenses() {
                 {data.damaged_count} damaged · {money(data.damaged_total)}
               </p>
             ) : null}
+            {data?.personal_count ? (
+              <p className="text-xs text-purple-600 dark:text-purple-400 flex items-center gap-1 mt-1">
+                <Gift className="w-3 h-3" />
+                {data.personal_count} personal · {money(data.personal_total)}
+              </p>
+            ) : null}
             {data?.rto_count ? (
               <p className="text-xs text-amber-600 flex items-center gap-1">
                 <RotateCcw className="w-3 h-3" />
@@ -300,16 +349,26 @@ export default function CourierExpenses() {
                   </TableCell></TableRow>
                 )}
                 {(data?.rows || []).map(r => (
-                  <TableRow key={r.order_id} data-testid={`expense-row-${r.order_id}`}>
+                  <TableRow key={r.order_id} data-testid={`expense-row-${r.order_id}`}
+                    className={r.personal ? "bg-purple-500/5" : ""}>
                     <TableCell className="text-sm whitespace-nowrap">{r.date}</TableCell>
                     <TableCell>
-                      <Link to={`/orders/${r.order_id}`}
-                        className="font-mono text-sm text-primary hover:underline"
-                        data-testid={`expense-order-link-${r.order_id}`}>
-                        {r.order_number}
-                      </Link>
+                      {r.personal ? (
+                        <Badge className="bg-purple-600 text-white text-[10px]" title={r.created_by ? `Added by ${r.created_by}` : ""}>
+                          <Gift className="w-2.5 h-2.5 mr-0.5" /> Personal
+                        </Badge>
+                      ) : (
+                        <Link to={`/orders/${r.order_id}`}
+                          className="font-mono text-sm text-primary hover:underline"
+                          data-testid={`expense-order-link-${r.order_id}`}>
+                          {r.order_number}
+                        </Link>
+                      )}
                     </TableCell>
-                    <TableCell className="text-sm max-w-[180px] truncate">{r.customer_name}</TableCell>
+                    <TableCell className="text-sm max-w-[180px] truncate" title={r.issue_note || ""}>
+                      {r.customer_name}
+                      {r.personal && r.issue_note && <span className="block text-[10px] text-muted-foreground truncate">{r.issue_note}</span>}
+                    </TableCell>
                     <TableCell className="font-mono text-xs whitespace-nowrap" data-testid={`docket-${r.order_id}`}>
                       {r.docket_no || <span className="text-muted-foreground">—</span>}
                     </TableCell>
@@ -317,7 +376,7 @@ export default function CourierExpenses() {
                       <Badge variant="outline" className="text-xs">{r.courier}</Badge>
                     </TableCell>
                     <TableCell className="text-xs">
-                      {r.error ? <span className="text-red-600">{r.error}</span> : (
+                      {r.amount_typed ? <span className="text-muted-foreground">amount typed</span> : r.error ? <span className="text-red-600">{r.error}</span> : (
                         <>{r.service}<br /><span className="text-muted-foreground">{r.zone}</span></>
                       )}
                     </TableCell>
@@ -339,13 +398,23 @@ export default function CourierExpenses() {
                     {showBreakdown && <TableCell className="text-sm font-mono text-right">{r.courier === "DTDC" ? money(r.gst) : "—"}</TableCell>}
                     <TableCell className="text-sm font-mono text-right font-semibold">{money(r.total)}</TableCell>
                     <TableCell>
+                      {r.personal ? (
+                        <div className="flex items-center gap-1">
+                          <Button variant="ghost" size="icon" className="h-7 w-7" title="Edit" onClick={() => openPersonal(r)}>
+                            <Pencil className="w-3.5 h-3.5" />
+                          </Button>
+                          <Button variant="ghost" size="icon" className="h-7 w-7" title="Remove" onClick={() => removePersonal(r)}>
+                            <Trash2 className="w-3.5 h-3.5 text-destructive" />
+                          </Button>
+                        </div>
+                      ) : (
                       <div className="flex items-center gap-1">
                         {supportsLiveTracking(r.courier) && r.docket_no && (
                           <CourierStatusDialog orderId={r.order_id} orderNumber={r.order_number}
                             courier={r.courier} docket={r.docket_no} />
                         )}
                         {(r.damaged || r.rto) ? (
-                          <button onClick={() => openFlags(r)} className="flex flex-wrap gap-1"
+                          <button onClick={() => canFlag && openFlags(r)} className="flex flex-wrap gap-1"
                             title={r.issue_note || "Edit flags"} data-testid={`flags-${r.order_id}`}>
                             {r.damaged && (
                               <Badge className="bg-red-100 text-red-800 text-[10px]">
@@ -358,14 +427,15 @@ export default function CourierExpenses() {
                               </Badge>
                             )}
                           </button>
-                        ) : (
+                        ) : canFlag ? (
                           <Button variant="ghost" size="sm" className="h-7 text-xs px-2 text-muted-foreground"
                             disabled={!!busy[r.order_id]} onClick={() => openFlags(r)}
                             data-testid={`flag-${r.order_id}`}>
                             Flag
                           </Button>
-                        )}
+                        ) : null}
                       </div>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -414,6 +484,73 @@ export default function CourierExpenses() {
             <Button variant="outline" onClick={() => setFlagFor(null)}>Cancel</Button>
             <Button onClick={saveFlags} disabled={!!busy[flagFor?.order_id]} data-testid="save-flags">
               Save
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Personal parcel (not an order) */}
+      <Dialog open={!!pp} onOpenChange={(v) => { if (!v) { setPp(null); setPpId(null); } }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>{ppId ? "Edit personal parcel" : "Add personal parcel"}</DialogTitle></DialogHeader>
+          <p className="text-xs text-muted-foreground">
+            A parcel sent to a friend or relative: not an order, but we still pay the courier for it.
+            For DTDC / Anjani the cost is worked out from weight and pincode; or type the amount paid.
+          </p>
+          {pp && (
+            <div className="grid grid-cols-2 gap-3 py-1">
+              <div>
+                <Label className="text-xs">Date sent</Label>
+                <Input type="date" value={pp.date} onChange={e => setPp({ ...pp, date: e.target.value })} className="mt-1" />
+              </div>
+              <div>
+                <Label className="text-xs">Courier</Label>
+                <Select value={pp.courier} onValueChange={(v) => setPp({ ...pp, courier: v })}>
+                  <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="DTDC">DTDC</SelectItem>
+                    <SelectItem value="Anjani">Anjani</SelectItem>
+                    <SelectItem value="Other">Other</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              {pp.courier === "Other" && (
+                <div className="col-span-2">
+                  <Label className="text-xs">Courier name</Label>
+                  <Input value={pp.other} onChange={e => setPp({ ...pp, other: e.target.value })} placeholder="e.g. India Post" className="mt-1" />
+                </div>
+              )}
+              <div className="col-span-2">
+                <Label className="text-xs">Sent to</Label>
+                <Input value={pp.recipient} onChange={e => setPp({ ...pp, recipient: e.target.value })} placeholder="Name of friend / relative" className="mt-1" />
+              </div>
+              <div>
+                <Label className="text-xs">Pincode</Label>
+                <Input inputMode="numeric" maxLength={6} value={pp.pincode} onChange={e => setPp({ ...pp, pincode: e.target.value.replace(/\D/g, "") })} className="mt-1" />
+              </div>
+              <div>
+                <Label className="text-xs">Weight (kg)</Label>
+                <Input type="number" step="0.001" min="0" value={pp.weight_kg} onChange={e => setPp({ ...pp, weight_kg: e.target.value })} className="mt-1" />
+              </div>
+              <div>
+                <Label className="text-xs">Docket / AWB</Label>
+                <Input value={pp.docket_no} onChange={e => setPp({ ...pp, docket_no: e.target.value })} className="mt-1" />
+              </div>
+              <div>
+                <Label className="text-xs">Amount paid ₹ {pp.courier === "Other" ? "" : "(optional)"}</Label>
+                <Input type="number" step="0.01" min="0" value={pp.amount} onChange={e => setPp({ ...pp, amount: e.target.value })}
+                  placeholder={pp.courier === "Other" ? "" : "auto"} className="mt-1" />
+              </div>
+              <div className="col-span-2">
+                <Label className="text-xs">Note (optional)</Label>
+                <Input value={pp.note} onChange={e => setPp({ ...pp, note: e.target.value })} placeholder="e.g. Diwali gift" className="mt-1" />
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => { setPp(null); setPpId(null); }}>Cancel</Button>
+            <Button onClick={savePersonal} disabled={ppSaving} data-testid="personal-save">
+              {ppSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : "Save"}
             </Button>
           </DialogFooter>
         </DialogContent>

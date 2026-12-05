@@ -769,14 +769,17 @@ MEDIA_ALLOWED_PREFIXES = (
 )
 # ...plus a read-only view of all orders (as admin sees them), and dispatching.
 MEDIA_READ_PREFIXES = ("/api/orders", "/api/settings", "/api/packaging-staff", "/api/work/packed-by",
-                       "/api/courier-options", "/api/dtdc/track/")
-MEDIA_WRITE_RE = re.compile(r"^/api/(orders/[^/]+/dispatch|upload|scan-barcode|slip-orientation|uploads/rotate)$")
+                       "/api/courier-options", "/api/dtdc/track/", "/api/courier-expenses")
+MEDIA_WRITE_RE = re.compile(r"^/api/(orders/[^/]+/dispatch|upload|scan-barcode|slip-orientation|uploads/rotate"
+                            r"|courier-expenses/personal(/[^/]+)?)$")
 
 
 def _media_may(method: str, path: str) -> bool:
     if any(path.startswith(p) for p in MEDIA_ALLOWED_PREFIXES):
         return True
     if method in ("GET", "HEAD") and any(path.startswith(p) for p in MEDIA_READ_PREFIXES):
+        return True
+    if method == "DELETE" and path.startswith("/api/courier-expenses/personal/"):
         return True
     return method in ("PUT", "POST") and bool(MEDIA_WRITE_RE.match(path))
 
@@ -9427,6 +9430,118 @@ async def dtdc_bill_check_excel(check_id: str, token: str = ""):
                              headers={"Content-Disposition": f"attachment; filename=dtdc-bill-check-{'-'.join(doc['invoices'])[:80]}.xlsx"})
 
 
+# ─── Personal parcels (not orders: gifts to friends / relatives) ──────────
+PERSONAL_PARCEL_ROLES = ["admin", "dispatch", "packaging", "accounts", "media"]
+
+
+def _personal_parcel_row(p: dict, periods: list) -> dict:
+    """A personal parcel costed like an order on the same courier; a typed amount wins."""
+    courier = str(p.get("courier") or "").strip()
+    fake = {"id": p.get("id"), "courier_name": courier,
+            "packaging": {"weight_kg": p.get("weight_kg"), "num_boxes": "1"},
+            "shipping_address": {"pincode": p.get("pincode"), "state": p.get("state"), "city": p.get("city")},
+            "dispatch": {"dispatched_at": p.get("date"), "lr_no": p.get("docket_no")}}
+    row = compute_order_expense(fake, periods) if _order_courier(fake) else None
+    if not row:
+        row = {"courier": courier or "Other", "date": p.get("date"), "docket_no": p.get("docket_no") or "",
+               "weight_kg": p.get("weight_kg") or 0, "num_boxes": "1", "pincode": p.get("pincode"),
+               "zone": "", "service": "", "base": 0.0, "fuel_percent": 0.0, "fuel": 0.0,
+               "base_plus_fuel": 0.0, "gst_percent": 0.0, "gst": 0.0, "total": 0.0}
+    amt = p.get("amount")
+    if amt not in (None, ""):
+        amt = round(float(amt), 2)
+        row.update({"base": amt, "fuel": 0.0, "fuel_percent": 0.0, "base_plus_fuel": amt, "gst": 0.0,
+                    "total": amt, "amount_typed": True, "error": None})
+        row.pop("error", None)
+    row.update({"order_id": p.get("id"), "order_number": "Personal", "personal": True,
+                "personal_id": p.get("id"), "customer_name": p.get("recipient") or "",
+                "issue_note": p.get("note") or "", "created_by": p.get("created_by") or "",
+                "damaged": False, "rto": False})
+    return row
+
+
+def _clean_personal_parcel(body: dict) -> dict:
+    date = str(body.get("date") or "")[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+        raise HTTPException(status_code=400, detail="Pick the date it was sent")
+    courier = str(body.get("courier") or "").strip()
+    if not courier:
+        raise HTTPException(status_code=400, detail="Pick the courier")
+    recipient = str(body.get("recipient") or "").strip()
+    if not recipient:
+        raise HTTPException(status_code=400, detail="Enter who it was sent to")
+    try:
+        weight = float(body.get("weight_kg") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Weight must be a number")
+    amount = body.get("amount")
+    if amount in ("", None):
+        amount = None
+    else:
+        try:
+            amount = round(float(amount), 2)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Amount must be a number")
+        if amount < 0:
+            raise HTTPException(status_code=400, detail="Amount cannot be negative")
+    pincode = re.sub(r"\D", "", str(body.get("pincode") or ""))[:6]
+    known = courier.lower().startswith("dtdc") or "anjani" in courier.lower()
+    if amount is None:
+        if not known:
+            raise HTTPException(status_code=400, detail="Enter the amount paid for this courier")
+        if weight <= 0:
+            raise HTTPException(status_code=400, detail="Enter the weight, or the amount paid")
+        if len(pincode) != 6:
+            raise HTTPException(status_code=400, detail="Enter the 6-digit pincode, or the amount paid")
+    info = _dtdc_pincodes.get(pincode) or {}
+    return {"date": date, "courier": courier, "recipient": recipient, "weight_kg": weight,
+            "pincode": pincode, "state": str(body.get("state") or info.get("state") or ""),
+            "city": info.get("city") or "", "docket_no": str(body.get("docket_no") or "").strip(),
+            "amount": amount, "note": str(body.get("note") or "").strip()}
+
+
+@api_router.post("/courier-expenses/personal")
+async def add_personal_parcel(body: dict, user=Depends(get_current_user)):
+    if user["role"] not in PERSONAL_PARCEL_ROLES:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    doc = _clean_personal_parcel(body)
+    doc.update({"id": str(uuid.uuid4()), "created_by": user["name"], "created_by_id": user["id"],
+                "created_at": datetime.now(timezone.utc).isoformat()})
+    await db.personal_parcels.insert_one(dict(doc))
+    doc.pop("_id", None)
+    return _personal_parcel_row(doc, await _fuel_surcharge_periods())
+
+
+@api_router.put("/courier-expenses/personal/{pid}")
+async def edit_personal_parcel(pid: str, body: dict, user=Depends(get_current_user)):
+    if user["role"] not in PERSONAL_PARCEL_ROLES:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    old = await db.personal_parcels.find_one({"id": pid, "deleted": {"$ne": True}}, {"_id": 0})
+    if not old:
+        raise HTTPException(status_code=404, detail="Not found")
+    if user["role"] != "admin" and old.get("created_by_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="Only the person who added it, or admin, can change it")
+    doc = _clean_personal_parcel(body)
+    doc.update({"updated_by": user["name"], "updated_at": datetime.now(timezone.utc).isoformat()})
+    await db.personal_parcels.update_one({"id": pid}, {"$set": doc})
+    return {"ok": True}
+
+
+@api_router.delete("/courier-expenses/personal/{pid}")
+async def delete_personal_parcel(pid: str, user=Depends(get_current_user)):
+    """Soft delete: the entry is hidden but kept, so nothing is lost."""
+    if user["role"] not in PERSONAL_PARCEL_ROLES:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    old = await db.personal_parcels.find_one({"id": pid, "deleted": {"$ne": True}}, {"_id": 0})
+    if not old:
+        raise HTTPException(status_code=404, detail="Not found")
+    if user["role"] != "admin" and old.get("created_by_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="Only the person who added it, or admin, can remove it")
+    await db.personal_parcels.update_one({"id": pid}, {"$set": {
+        "deleted": True, "deleted_by": user["name"], "deleted_at": datetime.now(timezone.utc).isoformat()}})
+    return {"ok": True}
+
+
 @api_router.get("/courier-expenses")
 async def courier_expenses(date_from: str = "", date_to: str = "",
                            courier: str = "all", user=Depends(get_current_user)):
@@ -9451,6 +9566,12 @@ async def courier_expenses(date_from: str = "", date_to: str = "",
             continue
         if not (start <= (row["date"] or "") <= end):
             continue
+        if courier != "all" and row["courier"].lower() != courier.lower():
+            continue
+        rows.append(row)
+
+    async for p in db.personal_parcels.find({"deleted": {"$ne": True}, "date": {"$gte": start, "$lte": end}}, {"_id": 0}):
+        row = _personal_parcel_row(p, periods)
         if courier != "all" and row["courier"].lower() != courier.lower():
             continue
         rows.append(row)
@@ -9485,6 +9606,8 @@ async def courier_expenses(date_from: str = "", date_to: str = "",
         "rto_total": round(sum(v["rto_total"] for v in summary.values()), 2),
         "rto_count": sum(v["rto_count"] for v in summary.values()),
         "count": len(rows), "unpriced": skipped,
+        "personal_count": sum(1 for r in rows if r.get("personal")),
+        "personal_total": round(sum(r["total"] for r in rows if r.get("personal")), 2),
     }
 
 
