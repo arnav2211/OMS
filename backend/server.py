@@ -2424,6 +2424,52 @@ async def undispatch_order(order_id: str, req: UndispatchRequest,
                                         or (order.get("dtdc_shipment") or {}).get("reference_number"))}
 
 
+class RtoReceivedRequest(BaseModel):
+    note: str = ""
+
+
+@api_router.post("/orders/{order_id}/rto-received")
+async def rto_received(order_id: str, req: RtoReceivedRequest, user=Depends(get_current_user)):
+    """The parcel came back to us (RTO). The order goes back to Packaging and the old
+    courier label is moved to the order's shipment history (kept, not deleted), so the
+    order can be booked again with any courier."""
+    if user["role"] not in ["admin", "dispatch"]:
+        raise HTTPException(status_code=403, detail="Admin or dispatch only")
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.get("status") == "cancelled":
+        raise HTTPException(status_code=400, detail="Order is cancelled")
+    now = datetime.now(timezone.utc).isoformat()
+    note = (req.note or "").strip()
+    st, unset, labels, push = {"updated_at": now}, {}, [], []
+    for name, key, field in _LIVE_LABEL_KEYS:
+        sh = order.get(key) or {}
+        if sh.get(field):
+            push.append({"courier": name, **{k: v for k, v in sh.items() if k != "raw"}, "rto_returned": True,
+                         "cancelled_by": user["name"], "cancelled_at": now,
+                         "cancel_reason": "RTO - parcel received back" + (f": {note}" if note else "")})
+            unset[key] = ""
+            labels.append(f"{name} {sh.get(field)}")
+    if order.get("status") == "dispatched":
+        st.update({"status": "packaging", "dispatch": {}})
+        st["undispatch_log"] = (order.get("undispatch_log") or []) + [{
+            "at": now, "by": user["name"], "reason": "RTO - parcel received back" + (f": {note}" if note else ""),
+            "previous_dispatch": order.get("dispatch") or {}}]
+        unset["dispatched_at"] = ""
+    elif not labels:
+        raise HTTPException(status_code=400, detail="No courier label on this order and it is not dispatched")
+    st["rto_returns"] = (order.get("rto_returns") or []) + [{
+        "at": now, "by": user["name"], "labels": labels, "note": note}]
+    upd = {"$set": st}
+    if unset:
+        upd["$unset"] = unset
+    if push:
+        upd["$push"] = {"cancelled_shipments": {"$each": push}}
+    await db.orders.update_one({"id": order_id}, upd)
+    return {"ok": True, "status": st.get("status") or order.get("status"), "labels": labels}
+
+
 @api_router.post("/orders/{order_id}/forward-to-packaging")
 async def forward_to_packaging(order_id: str, user=Depends(get_current_user)):
     if user["role"] != "admin":
@@ -8582,6 +8628,8 @@ async def _dtdc_save_label_as_slip(shipment: dict) -> str:
 
 async def _dtdc_mark_dispatched(order: dict, when: str, by: str, docket: str = "", slip_url: str = "") -> dict:
     """Shared dispatch write for both the manual button and the pickup poller."""
+    if _auto_redispatch_blocked(order, by):
+        return {"ok": False, "held": True}
     shipment = order.get("dtdc_shipment") or {}
     dispatch = order.get("dispatch") or {}
     slips = list(dispatch.get("dispatch_slip_images") or [])
@@ -10341,6 +10389,8 @@ async def shiprocket_dispatch(req: ShiprocketDispatchRequest, user=Depends(get_c
 
 async def _shiprocket_mark_dispatched(order: dict, when: str, by: str, docket: str = "") -> dict:
     """Shared dispatch write for the manual button and the pickup poller."""
+    if _auto_redispatch_blocked(order, by):
+        return {"ok": False, "held": True}
     shp = order.get("shiprocket_shipment") or {}
     docket = docket or shp.get("awb") or ""
     dispatch = order.get("dispatch") or {}
@@ -10901,6 +10951,8 @@ async def _sm_label_bytes(shp: dict) -> bytes:
 
 async def _shipmozo_mark_dispatched(order: dict, when: str, by: str, docket: str = "") -> dict:
     """Shared dispatch write for the manual button and the pickup poller."""
+    if _auto_redispatch_blocked(order, by):
+        return {"ok": False, "held": True}
     shp = order.get("shipmozo_shipment") or {}
     docket = docket or shp.get("awb") or ""
     dispatch = order.get("dispatch") or {}
@@ -11488,6 +11540,8 @@ async def _xb_label_bytes(shp: dict) -> bytes:
 
 async def _xpressbees_mark_dispatched(order: dict, when: str, by: str, docket: str = "") -> dict:
     """Shared dispatch write for the manual button, the webhook and the poller."""
+    if _auto_redispatch_blocked(order, by):
+        return {"ok": False, "held": True}
     shp = order.get("xpressbees_shipment") or {}
     docket = docket or shp.get("awb") or ""
     dispatch = order.get("dispatch") or {}
@@ -12287,6 +12341,8 @@ async def delhivery_labels(ids: str, token: str = "", user=None):
 
 
 async def _delhivery_mark_dispatched(order: dict, when: str, by: str, docket: str = "") -> dict:
+    if _auto_redispatch_blocked(order, by):
+        return {"ok": False, "held": True}
     shp = order.get("delhivery_shipment") or {}
     docket = docket or shp.get("awb") or ""
     dispatch = order.get("dispatch") or {}
@@ -12830,6 +12886,8 @@ async def delhivery_b2b_labels(ids: str, token: str = "", user=None):
 
 
 async def _delhivery_b2b_mark_dispatched(order: dict, when: str, by: str, docket: str = "") -> dict:
+    if _auto_redispatch_blocked(order, by):
+        return {"ok": False, "held": True}
     shp = order.get("delhivery_b2b_shipment") or {}
     docket = docket or shp.get("lrn") or ""
     dispatch = order.get("dispatch") or {}
@@ -13378,6 +13436,33 @@ _LIVE_LABEL_KEYS = (("DTDC", "dtdc_shipment", "reference_number"), ("Amazon", "a
                     ("Shiprocket", "shiprocket_shipment", "awb"), ("Delhivery", "delhivery_shipment", "awb"),
                     ("Delhivery B2B", "delhivery_b2b_shipment", "lrn"), ("Shipmozo", "shipmozo_shipment", "awb"),
                     ("XpressBees", "xpressbees_shipment", "awb"))
+
+
+_LABEL_ID_FIELDS = ("awb", "tracking_id", "reference_number", "lrn", "shipment_id", "tracking", "docket")
+
+
+def _live_label_ids(order: dict) -> set:
+    ids = set()
+    for _, key, _f in _LIVE_LABEL_KEYS:
+        sh = order.get(key) or {}
+        for f in _LABEL_ID_FIELDS:
+            v = str(sh.get(f) or "").strip()
+            if v:
+                ids.add(v)
+    return ids
+
+
+def _auto_redispatch_blocked(order: dict, by: str) -> bool:
+    """A courier poller must not re-dispatch an order that admin un-dispatched on the
+    same label (e.g. the parcel came back RTO). Only a new label dispatches it again."""
+    if not str(by or "").endswith("(auto)"):
+        return False
+    undone = {str((u.get("previous_dispatch") or {}).get("lr_no") or "").strip()
+              for u in (order.get("undispatch_log") or [])} - {""}
+    hit = undone & _live_label_ids(order)
+    if hit:
+        logging.info(f"auto-dispatch held for {order.get('order_number')}: label {', '.join(hit)} was un-dispatched")
+    return bool(hit)
 
 
 def _refuse_if_booked_elsewhere(order: dict, own: str):
@@ -13993,6 +14078,8 @@ async def _save_label_as_slip(shipment: dict) -> str:
 
 async def _amazon_mark_dispatched(order: dict, when: str, by: str, docket: str = "", slip_url: str = "") -> dict:
     """Shared dispatch write for both the manual button and the pickup poller."""
+    if _auto_redispatch_blocked(order, by):
+        return {"ok": False, "held": True}
     shipment = order.get("amazon_shipment") or {}
     dispatch = order.get("dispatch") or {}
     slips = list(dispatch.get("dispatch_slip_images") or [])

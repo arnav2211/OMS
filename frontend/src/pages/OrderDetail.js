@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { ArrowLeft, Package, Truck, Edit, Printer, Trash2, FileText, X, Share2, Copy, ClipboardCopy, History, Upload, Lock, ExternalLink, RefreshCw } from "lucide-react";
+import { ArrowLeft, Package, Truck, Edit, Printer, Trash2, FileText, X, Share2, Copy, ClipboardCopy, History, Upload, Lock, ExternalLink, RefreshCw, RotateCcw } from "lucide-react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import api from "@/lib/api";
 import { compressImage } from "@/lib/compressImage";
@@ -241,6 +241,32 @@ export default function OrderDetail() {
       setUndispatching(false);
     }
   };
+  // Parcel came back (RTO): back to Packaging, old label moved to history, so it can be booked again.
+  const LIVE_LABELS = [["DTDC", "dtdc_shipment", "reference_number"], ["Amazon Shipping", "amazon_shipment", "shipment_id"],
+    ["Shiprocket", "shiprocket_shipment", "awb"], ["Delhivery", "delhivery_shipment", "awb"],
+    ["Delhivery B2B", "delhivery_b2b_shipment", "lrn"], ["Shipmozo", "shipmozo_shipment", "awb"],
+    ["XpressBees", "xpressbees_shipment", "awb"]];
+  const liveLabels = order ? LIVE_LABELS.filter(([, k, f]) => order[k]?.[f]).map(([n, k, f]) => `${n} ${order[k][f]}`) : [];
+  const [rtoBusy, setRtoBusy] = useState(false);
+  const doRtoReceived = async () => {
+    const what = liveLabels.length ? liveLabels.join(", ") : "the dispatch";
+    if (!window.confirm(`Parcel for ${order.order_number} has come back to us (RTO)?
+
+` +
+      `The order goes back to Packaging and ${what} is moved to the order's shipment history ` +
+      `(kept, not deleted), so you can book it again with any courier.`)) return;
+    const note = window.prompt("Note (optional), e.g. reason for RTO:", "");
+    if (note === null) return;
+    setRtoBusy(true);
+    try {
+      await api.post(`/orders/${id}/rto-received`, { note });
+      toast.success("RTO received: order is back in Packaging and can be booked again");
+      loadOrder();
+    } catch (err) {
+      toast.error(err.response?.data?.detail || "Failed");
+    } finally { setRtoBusy(false); }
+  };
+
   const openDispatch = () => {
     const d = order.dispatch || {};
     setDispatchData({
@@ -1133,6 +1159,15 @@ export default function OrderDetail() {
                   Un-dispatch
                 </Button>
               )}
+              {["admin", "dispatch"].includes(user?.role) && order.status !== "cancelled"
+                && (order.status === "dispatched" || liveLabels.length > 0) && (
+                <Button variant="outline" size="sm" disabled={rtoBusy}
+                        className="ml-2 border-amber-500/60 text-amber-600 hover:bg-amber-500/10"
+                        onClick={doRtoReceived} data-testid="rto-received-btn"
+                        title="The parcel came back to us: move the old label to history and book again">
+                  <RotateCcw className="w-4 h-4 mr-1" /> RTO received, book again
+                </Button>
+              )}
             </div>
           </CardHeader>
           <CardContent className="space-y-2 text-sm">
@@ -1387,7 +1422,8 @@ export default function OrderDetail() {
             {undispatchStep === 2 && (
               <p>If a courier shipment was actually booked (Amazon, DTDC, India Post), this
               does <b>NOT cancel the booking</b> — the courier may still pick up and bill it.
-              Cancel with the courier separately if a real consignment exists.</p>
+              Cancel with the courier separately if a real consignment exists.
+              If the parcel <b>came back (RTO)</b>, close this and use <b>RTO received, book again</b> instead.</p>
             )}
             {undispatchStep === 3 && (
               <p>Final confirmation: the order leaves dispatch reports and reappears in the
