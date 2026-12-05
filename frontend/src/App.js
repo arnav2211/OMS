@@ -96,7 +96,7 @@ function AppRoutes() {
       <Route path="/accounts" element={<ProtectedRoute allowedRoles={["admin"]}><AdminAccounts /></ProtectedRoute>} />
       <Route path="/admin-alerts" element={<ProtectedRoute allowedRoles={["admin"]}><AdminAlerts /></ProtectedRoute>} />
       <Route path="/compare-rates" element={<ProtectedRoute><CourierCompare /></ProtectedRoute>} />
-      <Route path="/book-shipments" element={<ProtectedRoute allowedRoles={["admin", "dispatch", "packaging", "accounts"]}><BookShipments /></ProtectedRoute>} />
+      <Route path="/book-shipments" element={<ProtectedRoute allowedRoles={["admin", "dispatch", "packaging", "accounts", "media"]}><BookShipments /></ProtectedRoute>} />
       {/* Old single-courier pages: out of the nav, still reachable by URL as a fallback. */}
       <Route path="/dtdc" element={<ProtectedRoute><DTDCCalculator /></ProtectedRoute>} />
       <Route path="/anjani" element={<ProtectedRoute><AnjaniChecker /></ProtectedRoute>} />

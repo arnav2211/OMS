@@ -772,10 +772,19 @@ MEDIA_READ_PREFIXES = ("/api/orders", "/api/settings", "/api/packaging-staff", "
                        "/api/courier-options", "/api/dtdc/track/", "/api/courier-expenses")
 MEDIA_WRITE_RE = re.compile(r"^/api/(orders/[^/]+/dispatch|upload|scan-barcode|slip-orientation|uploads/rotate"
                             r"|courier-expenses/personal(/[^/]+)?|courier-expenses/fuel-surcharges|orders/[^/]+/flags)$")
+# Booking shipments + comparing couriers (Book Shipments / Compare Couriers pages).
+MEDIA_SHIP_RE = re.compile(r"^/api/((dtdc|amazon|shiprocket|shipmozo|xpressbees|delhivery|delhivery-b2b)/"
+                           r"(check/[^/]+|bookable|preview|quote|book|bulk-book|cancel|bulk-cancel|dispatch"
+                           r"|sync-tracking|labels|labels-sheet|label/[^/]+|wallet|warehouses|attach|track/[^/]+"
+                           r"|link-shipment|calculate|carrier-risk)"
+                           r"|amazon/orders/[^/]+/(ship-to|confirm-shipment)"
+                           r"|shipments/[^/]+|rates/compare)$")
 
 
 def _media_may(method: str, path: str) -> bool:
     if any(path.startswith(p) for p in MEDIA_ALLOWED_PREFIXES):
+        return True
+    if MEDIA_SHIP_RE.match(path):
         return True
     if method in ("GET", "HEAD") and any(path.startswith(p) for p in MEDIA_READ_PREFIXES):
         return True
@@ -7948,7 +7957,7 @@ async def _dtdc_prepare(order: dict, force_account: Optional[str] = None) -> dic
 @api_router.get("/dtdc/bookable")
 async def dtdc_bookable_orders(user=Depends(get_current_user)):
     """DTDC orders packing has weighed, with the account each would book on."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     orders = await ship_orders.find({
         "courier_name": {"$regex": r"^\s*dtdc", "$options": "i"},
@@ -8000,7 +8009,7 @@ class DtdcBookRequest(BaseModel):
 @api_router.post("/dtdc/preview")
 async def dtdc_preview(req: DtdcBookRequest, user=Depends(get_current_user)):
     """Exactly what would be booked — account, service, charge. Books nothing."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     order = await ship_orders.find_one({"id": req.order_id}, {"_id": 0})
     if not order:
@@ -8018,7 +8027,7 @@ async def dtdc_preview(req: DtdcBookRequest, user=Depends(get_current_user)):
 @api_router.post("/dtdc/book")
 async def dtdc_book(req: DtdcBookRequest, user=Depends(get_current_user)):
     """BOOKS a real DTDC consignment on the routed account."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized to book")
     order = await ship_orders.find_one({"id": req.order_id}, {"_id": 0})
     if not order:
@@ -8139,7 +8148,7 @@ async def _bulk_book(order_ids, book_one, user, label):
 @api_router.post("/dtdc/bulk-book")
 async def dtdc_bulk_book(req: BulkBookRequest, user=Depends(get_current_user)):
     """BOOKS real DTDC consignments for several orders."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized to book")
 
     async def one(oid):
@@ -8195,7 +8204,7 @@ async def _dtdc_cancel_one(order_id: str, user) -> dict:
 @api_router.post("/dtdc/cancel")
 async def dtdc_cancel(req: CancelLabelRequest, user=Depends(get_current_user)):
     """Cancels one DTDC consignment so the order can be rebooked."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     return await _dtdc_cancel_one(req.order_id, user)
 
@@ -8203,7 +8212,7 @@ async def dtdc_cancel(req: CancelLabelRequest, user=Depends(get_current_user)):
 @api_router.post("/dtdc/bulk-cancel")
 async def dtdc_bulk_cancel(req: BulkBookRequest, user=Depends(get_current_user)):
     """Cancels several DTDC consignments, one result line each."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
 
     async def one(oid):
@@ -8670,7 +8679,7 @@ class DtdcDispatchRequest(BaseModel):
 @api_router.post("/dtdc/dispatch")
 async def dtdc_manual_dispatch(req: DtdcDispatchRequest, user=Depends(get_current_user)):
     """Dispatch now, without waiting for DTDC to report pickup."""
-    if user["role"] not in ["admin", "dispatch", "packaging"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     order = await ship_orders.find_one({"id": req.order_id}, {"_id": 0})
     if not order:
@@ -8781,7 +8790,7 @@ async def _dtdc_sync_all() -> list:
 
 @api_router.post("/dtdc/sync-tracking")
 async def dtdc_sync_tracking(user=Depends(get_current_user)):
-    if user["role"] not in ["admin", "dispatch", "packaging"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     notes = await _dtdc_sync_all()
     return {"ok": True, "dispatched": notes, "count": len(notes)}
@@ -10034,7 +10043,7 @@ async def _compare_amazon(pincode: str, weight: float, cod: bool) -> list:
 # ═══════════════════════════════════════════════════════════════════════════
 SR_BASE = "https://apiv2.shiprocket.in/v1/external"
 SR_PICKUP_LOCATION = os.environ.get("SHIPROCKET_PICKUP_LOCATION", "Primary")
-SR_ROLES = ["admin", "dispatch", "packaging", "accounts"]
+SR_ROLES = ["admin", "dispatch", "packaging", "accounts", "media"]
 SR_COURIER_RE = {"$regex": r"^\s*shiprocket", "$options": "i"}
 
 
@@ -10496,7 +10505,7 @@ SHIPMOZO = {
     "pickup_pincode": os.environ.get("SHIPMOZO_PICKUP_PINCODE", os.environ.get("AMAZON_SHIP_ORIGIN_PINCODE", "440025")).strip(),
 }
 SM_BASE = "https://shipping-api.com/app/api/v1"
-SM_ROLES = ["admin", "dispatch", "packaging", "accounts"]
+SM_ROLES = ["admin", "dispatch", "packaging", "accounts", "media"]
 SM_COURIER_RE = {"$regex": r"^\s*shipmozo", "$options": "i"}
 SM_SYNC_INTERVAL = int(os.environ.get("SHIPMOZO_SYNC_INTERVAL", "300"))
 
@@ -11160,7 +11169,7 @@ XPRESSBEES = {
     "pickup_pincode": os.environ.get("XPRESSBEES_PICKUP_PINCODE", os.environ.get("AMAZON_SHIP_ORIGIN_PINCODE", "440025")).strip(),
 }
 XB_BASE = "https://shipment.xpressbees.com/api"
-XB_ROLES = ["admin", "dispatch", "packaging", "accounts"]
+XB_ROLES = ["admin", "dispatch", "packaging", "accounts", "media"]
 XB_COURIER_RE = {"$regex": r"^\s*xpress\s*bees", "$options": "i"}
 # Services XpressBees quotes but refuses to book over the API (404, no message). 12944
 # "Wallet Surface - 250gm" is always the cheapest quote, so it blocked every booking (CS-2059).
@@ -11947,7 +11956,7 @@ class AmazonShipTo(BaseModel):
 @api_router.put("/amazon/orders/{order_id}/ship-to")
 async def amazon_set_ship_to(order_id: str, req: AmazonShipTo, user=Depends(get_current_user)):
     """Buyer's delivery details copied from Seller Central, for a self-ship label."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     a = await db.amazon_orders.find_one({"id": order_id}, {"_id": 0})
     if not a:
@@ -11989,7 +11998,7 @@ async def amazon_get_ship_to(order_id: str, user=Depends(get_current_user)):
 
 @api_router.post("/amazon/orders/{order_id}/confirm-shipment")
 async def amazon_confirm_shipment_now(order_id: str, user=Depends(get_current_user)):
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     return await _amz_confirm_shipment(order_id, force=True)
 
@@ -12005,7 +12014,7 @@ DELHIVERY = {
     "pickup_name": os.environ.get("DELHIVERY_PICKUP_NAME", "MANGALAM AGRO").strip(),
     "origin_pin": os.environ.get("DELHIVERY_ORIGIN_PINCODE", os.environ.get("AMAZON_SHIP_ORIGIN_PINCODE", "440025")),
 }
-DLV_ROLES = ["admin", "dispatch", "packaging", "accounts"]
+DLV_ROLES = ["admin", "dispatch", "packaging", "accounts", "media"]
 DLV_COURIER_RE = {"$regex": r"^\s*delhivery", "$options": "i"}
 DLV_MODES = {1: ("S", "Delhivery Surface"), 2: ("E", "Delhivery Express (Air)")}
 DLV_SYNC_INTERVAL = int(os.environ.get("DELHIVERY_SYNC_INTERVAL", "180"))
@@ -13092,7 +13101,7 @@ async def _compare_delhivery_b2b(pincode: str, weight: float, cod: bool) -> list
 # each courier's own endpoints - this only gathers the orders into one list,
 # prints their labels as one PDF, and lets a weighed order be given a courier.
 # ═══════════════════════════════════════════════════════════════════════════
-SHIP_ROLES = ["admin", "dispatch", "packaging", "accounts"]
+SHIP_ROLES = ["admin", "dispatch", "packaging", "accounts", "media"]
 SHIP_API_COURIERS = ["DTDC", "Amazon", "Shiprocket", "Shipmozo", "XpressBees", "Delhivery", "Delhivery B2B"]
 
 
@@ -13698,7 +13707,7 @@ AMAZON_COURIER_RE = {"$regex": r"^\s*amazon", "$options": "i"}
 @api_router.get("/amazon/bookable")
 async def amazon_bookable_orders(user=Depends(get_current_user)):
     """Orders assigned to Amazon courier that packing has weighed and that are not booked yet."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     orders = await ship_orders.find({
         "courier_name": AMAZON_COURIER_RE,
@@ -13737,7 +13746,7 @@ async def amazon_bookable_orders(user=Depends(get_current_user)):
 @api_router.post("/amazon/quote")
 async def amazon_quote_order(req: AmazonBookRequest, user=Depends(get_current_user)):
     """Live rates for a specific order — read-only, books nothing."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     if not _amazon_configured():
         raise HTTPException(status_code=400, detail="Amazon Shipping API is not configured")
@@ -13810,7 +13819,7 @@ async def amazon_quote_order(req: AmazonBookRequest, user=Depends(get_current_us
 @api_router.post("/amazon/book")
 async def amazon_book_order(req: AmazonBookRequest, user=Depends(get_current_user)):
     """PURCHASES a real Amazon shipment (this costs money and schedules a pickup)."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized to book shipments")
     if not _amazon_configured():
         raise HTTPException(status_code=400, detail="Amazon Shipping API is not configured")
@@ -13961,7 +13970,7 @@ async def amazon_bulk_book(req: BulkBookRequest, user=Depends(get_current_user))
     payment_mode applies to the whole batch and defaults to prepaid, so a bulk
     run can never turn prepaid orders into COD by accident.
     """
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized to book")
     mode = (req.payment_mode or "prepaid").strip().lower()
     if mode not in ("prepaid", "cod"):
@@ -14020,7 +14029,7 @@ async def _amazon_cancel_one(order_id: str, user) -> dict:
 @api_router.post("/amazon/cancel")
 async def amazon_cancel(req: CancelLabelRequest, user=Depends(get_current_user)):
     """Cancels one Amazon shipment so the order can be rebooked."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     return await _amazon_cancel_one(req.order_id, user)
 
@@ -14028,7 +14037,7 @@ async def amazon_cancel(req: CancelLabelRequest, user=Depends(get_current_user))
 @api_router.post("/amazon/bulk-cancel")
 async def amazon_bulk_cancel(req: BulkBookRequest, user=Depends(get_current_user)):
     """Cancels several Amazon shipments, one result line each."""
-    if user["role"] not in ["admin", "dispatch", "packaging", "accounts"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "accounts", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
 
     async def one(oid):
@@ -14161,7 +14170,7 @@ async def amazon_link_shipment(req: AmazonLinkRequest, user=Depends(get_current_
     """Attach a shipment that was booked directly in the Amazon portal, so the
     OMS can track it and auto-dispatch on pickup. No label is available for
     these — Amazon only returns documents to the caller that purchased them."""
-    if user["role"] not in ["admin", "dispatch", "packaging"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     order = await ship_orders.find_one({"id": req.order_id}, {"_id": 0})
     if not order:
@@ -14195,7 +14204,7 @@ async def amazon_link_shipment(req: AmazonLinkRequest, user=Depends(get_current_
 @api_router.post("/amazon/sync-tracking")
 async def amazon_sync_tracking(user=Depends(get_current_user)):
     """Check Amazon tracking now and dispatch anything already picked up."""
-    if user["role"] not in ["admin", "dispatch", "packaging"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     notes = await _amazon_sync_all()
     return {"ok": True, "dispatched": notes, "count": len(notes)}
@@ -14210,7 +14219,7 @@ class AmazonDispatchRequest(BaseModel):
 @api_router.post("/amazon/dispatch")
 async def amazon_manual_dispatch(req: AmazonDispatchRequest, user=Depends(get_current_user)):
     """Dispatch now, without waiting for Amazon to report pickup."""
-    if user["role"] not in ["admin", "dispatch", "packaging"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     order = await ship_orders.find_one({"id": req.order_id}, {"_id": 0})
     if not order:
