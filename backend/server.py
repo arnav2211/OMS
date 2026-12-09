@@ -10843,16 +10843,27 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
         first = chosen
         # Shipmozo's rate list includes couriers that then refuse the pincode on assign
         # (CS-2062: "XpressBees 0.5 Kg" for 144001). Take the next cheapest instead of stopping.
-        for alt in [c for c in couriers if c is not first][:4]:
+        broken = set()            # courier families whose AWB pool failed: skip their other services too
+        for alt in [c for c in couriers if c is not first][:8]:
             # ...and couriers Shipmozo cannot book over the API at all (CS-2245: Ekart Heavy MPS
             # always "Shipment already present", even on a fresh order).
-            if ok or not re.search(r"servic|pincode|already present", msg or "", re.I):
+            # ...and a courier whose AWB pool is broken at Shipmozo (CS-2353/2354, 9 Dec 2026: every
+            # XpressBees assign said "AirWayBillNO Already exists", even on a fresh order; no AWB is made).
+            if ok or not re.search(r"servic|pincode|already present|already exist|airwaybill", msg or "", re.I):
                 break
+            if re.search(r"already exist|airwaybill", msg or "", re.I):
+                broken.add(chosen["name"].split()[0].lower())
+            if alt["name"].split()[0].lower() in broken:
+                continue
             logging.warning(f"shipmozo assign {ref} ({sm_oid}): {chosen['name']} refused ({msg}), trying {alt['name']}")
             chosen = alt
             ok, data, msg = await _sm_call("POST", "/assign-courier", json={"order_id": sm_oid, "courier_id": chosen["courier_id"]})
         if not ok:
             logging.warning(f"shipmozo assign {ref} ({sm_oid}): {msg}")
+            if re.search(r"already exist|airwaybill", msg or "", re.I):
+                raise HTTPException(status_code=400, detail=(
+                    f"{chosen['name']} is refusing bookings on Shipmozo right now ({msg}). No AWB or slip was created, "
+                    f"so nothing exists to view. Pick another courier (Compare Couriers / Get rates) and book again."))
             raise HTTPException(status_code=400, detail=f"Shipmozo could not assign {chosen['name']}: {msg}")
         if chosen is not first:
             pickup_switch = f"{first['name']} refused by Shipmozo, booked {chosen['name']} instead"
