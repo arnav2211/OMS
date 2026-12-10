@@ -10849,7 +10849,10 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
             # always "Shipment already present", even on a fresh order).
             # ...and a courier whose AWB pool is broken at Shipmozo (CS-2353/2354, 9 Dec 2026: every
             # XpressBees assign said "AirWayBillNO Already exists", even on a fresh order; no AWB is made).
-            if ok or not re.search(r"servic|pincode|already present|already exist|airwaybill", msg or "", re.I):
+            # "AirWayBillNO Already exists" (broken AWB pool) is NOT switched: the user wants the courier they
+            # picked, never a silent change (CS-2366, 10 Dec 2026) - it stops with a clear message instead.
+            if ok or not re.search(r"servic|pincode|already present", msg or "", re.I) \
+                    or re.search(r"already exist|airwaybill", msg or "", re.I):
                 break
             if re.search(r"already exist|airwaybill", msg or "", re.I):
                 broken.add(chosen["name"].split()[0].lower())
@@ -10863,7 +10866,7 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
             if re.search(r"already exist|airwaybill", msg or "", re.I):
                 raise HTTPException(status_code=400, detail=(
                     f"{chosen['name']} is refusing bookings on Shipmozo right now ({msg}). No AWB or slip was created, "
-                    f"so nothing exists to view. Pick another courier (Compare Couriers / Get rates) and book again."))
+                    f"so nothing exists to view. Book it on XpressBees direct / another provider, or pick another courier."))
             raise HTTPException(status_code=400, detail=f"Shipmozo could not assign {chosen['name']}: {msg}")
         if chosen is not first:
             pickup_switch = f"{first['name']} refused by Shipmozo, booked {chosen['name']} instead"
