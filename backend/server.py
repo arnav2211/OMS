@@ -10844,7 +10844,9 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
         # Shipmozo's rate list includes couriers that then refuse the pincode on assign
         # (CS-2062: "XpressBees 0.5 Kg" for 144001). Take the next cheapest instead of stopping.
         broken = set()            # courier families whose AWB pool failed: skip their other services too
-        for alt in [c for c in couriers if c is not first][:8]:
+        # No automatic switch to another courier, ever: the picked courier is booked or the booking
+        # stops and the user decides (CS-2366, 10 Dec 2026).
+        for alt in []:
             # ...and couriers Shipmozo cannot book over the API at all (CS-2245: Ekart Heavy MPS
             # always "Shipment already present", even on a fresh order).
             # ...and a courier whose AWB pool is broken at Shipmozo (CS-2353/2354, 9 Dec 2026: every
@@ -11443,7 +11445,8 @@ async def xpressbees_book(req: XpressbeesBookRequest, user=Depends(get_current_u
     ok, data, msg = await _xb_call("POST", "/shipments2", json=body)
     # a service XpressBees quoted but will not book (404, blank) or not for this pincode: try the next cheapest
     tried = [chosen]
-    for alt in [c for c in couriers if c is not chosen][:3]:
+    # No automatic switch to another service: book the picked one or stop and let the user decide (CS-2366).
+    for alt in []:
         if ok or not (not (msg or "").strip() or re.search(r"not servic", msg or "", re.I)):
             break
         logging.warning(f"xpressbees book {ref}: service {chosen['courier_id']} refused ({msg!r}), trying {alt['courier_id']}")
