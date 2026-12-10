@@ -11042,6 +11042,30 @@ async def _sm_adopt_panel_bookings() -> int:
                                      "shipmozo_shipment.awb": {"$in": ["", None]},
                                      "status": {"$nin": ["dispatched", "cancelled"]}}, {"_id": 0}).limit(50):
         prev = o["shipmozo_pushed"]
+        # Never take a Shipmozo booking over an order that is no longer on Shipmozo or already has
+        # another label (CS-2366, 10 Dec 2026: booked on DTDC, then a late Shipmozo AWB flipped it to XpressBees).
+        others = [k for k in _LIVE_LABEL_KEYS if k[1] != "shipmozo_shipment" and (o.get(k[1]) or {}).get(k[2])]
+        if not courier_name_is_sm(o) or others:
+            logging.warning(f"shipmozo takeover skipped for {o.get('order_number')}: courier {o.get('courier_name')!r}, "
+                            f"other labels {[k[0] for k in others]} - cancelling the leftover Shipmozo order")
+            # the leftover Shipmozo order must not turn into a second, charged label later
+            try:
+                okd, d, _m = await _sm_call("GET", f"/get-order-detail/{prev['sm_order_id']}")
+                late_awb = str(_sm_find(d, "awb_number") or "") if okd else ""
+                okc, _d, cmsg = await _sm_call("POST", "/cancel-order", json={"order_id": prev["sm_order_id"], "awb_number": late_awb})
+                if okc or "CANCEL" in str(_sm_find(d, "order_status") or "").upper():
+                    now = datetime.now(timezone.utc).isoformat()
+                    upd = {"$unset": {"shipmozo_pushed": ""}}
+                    if late_awb:
+                        upd["$push"] = {"cancelled_shipments": {"courier": "Shipmozo", "reference": prev.get("reference"),
+                                        "sm_order_id": prev["sm_order_id"], "awb": late_awb, "cancelled_by": "OMS (leftover Shipmozo order)",
+                                        "cancelled_at": now, "cancel_reason": f"Order moved to {o.get('courier_name')}"}}
+                    await ship_orders.update_one({"id": o["id"]}, upd)
+                else:
+                    logging.warning(f"shipmozo leftover cancel {prev['sm_order_id']}: {cmsg}")
+            except Exception as e:
+                logging.warning(f"shipmozo leftover cancel {prev.get('sm_order_id')}: {e}")
+            continue
         try:
             ok, d, msg = await _sm_call("GET", f"/get-order-detail/{prev['sm_order_id']}")
         except Exception as e:
