@@ -1766,6 +1766,10 @@ async def list_orders(
     elif payment_status == "any_paid":          # full or partial - the Accounts payment-check list
         query["$expr"] = {"$gt": [{"$ifNull": ["$amount_paid", 0]}, 0]}
 
+    if invoice_status or payment_status == "any_paid":
+        # An RTO resend re-ships an order that was already invoiced and paid;
+        # listing it again in Accounts would count the same sale twice.
+        query["is_resend"] = {"$ne": True}
     if invoice_status == "uploaded":
         query["tax_invoice_url"] = {"$nin": ["", None]}
     elif invoice_status == "pending":
@@ -5273,7 +5277,7 @@ async def scan_barcode(file: UploadFile = File(...), user=Depends(get_current_us
 # Reports
 @api_router.get("/reports/sales")
 async def sales_report(date_from: Optional[str] = None, date_to: Optional[str] = None, admin=Depends(require_admin)):
-    query = {}
+    query = dict(NOT_RESEND)
     if date_from:
         query.setdefault("created_at", {})["$gte"] = date_from
     if date_to:
@@ -5457,7 +5461,7 @@ async def sales_leaderboard(period: str = "month", user=Depends(get_current_user
               if (u.get("username") or "").lower() not in LEADERBOARD_EXCLUDE]
     ids = [u["id"] for u in people]
     stats = {i: {"sales": 0.0, "orders": 0, "customers": set()} for i in ids}
-    async for o in db.orders.find({"telecaller_id": {"$in": ids}, "status": {"$ne": "cancelled"},
+    async for o in db.orders.find({"telecaller_id": {"$in": ids}, "status": {"$ne": "cancelled"}, **NOT_RESEND,
                                    "created_at": {"$gte": start.astimezone(timezone.utc).isoformat()}},
                                   {"_id": 0, "telecaller_id": 1, "subtotal": 1, "customer_id": 1}):
         st = stats[o["telecaller_id"]]
@@ -5750,7 +5754,7 @@ async def telecaller_sales(
 ):
     # If admin provides telecaller_id, use that; otherwise use own id
     target_id = telecaller_id if (telecaller_id and user["role"] == "admin") else user["id"]
-    query = {"telecaller_id": target_id, "status": {"$ne": "cancelled"}}
+    query = {"telecaller_id": target_id, "status": {"$ne": "cancelled"}, **NOT_RESEND}
     ist = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(ist)
 
@@ -5801,7 +5805,7 @@ async def payment_received_sales(
     if user["role"] not in ["admin", "telecaller"]:
         raise HTTPException(status_code=403, detail="Admin or telecaller only")
     target_id = telecaller_id if (telecaller_id and user["role"] == "admin") else user["id"]
-    query = {"telecaller_id": target_id, "payment_check_status": "received"}
+    query = {"telecaller_id": target_id, "payment_check_status": "received", **NOT_RESEND}
     ist = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(ist)
     if date_from or date_to:
@@ -5854,18 +5858,18 @@ async def accounts_dashboard(
     elif period == "month":
         date_filter = {"$gte": now.replace(day=1, hour=0, minute=0, second=0).isoformat()}
 
-    invoice_query = {"gst_applicable": True, "tax_invoice_url": {"$exists": True, "$ne": ""}}
-    payment_query = {"payment_check_status": "received"}
+    invoice_query = {"gst_applicable": True, "tax_invoice_url": {"$exists": True, "$ne": ""}, **NOT_RESEND}
+    payment_query = {"payment_check_status": "received", **NOT_RESEND}
     if date_filter:
         invoice_query["updated_at"] = date_filter
         payment_query["payment_checked_at"] = date_filter
 
     total_invoices = await db.orders.count_documents(invoice_query)
-    gst_total = await db.orders.count_documents({"gst_applicable": True})
-    gst_without_invoice = await db.orders.count_documents({"gst_applicable": True, "$or": [{"tax_invoice_url": {"$exists": False}}, {"tax_invoice_url": ""}]})
+    gst_total = await db.orders.count_documents({"gst_applicable": True, **NOT_RESEND})
+    gst_without_invoice = await db.orders.count_documents({"gst_applicable": True, **NOT_RESEND, "$or": [{"tax_invoice_url": {"$exists": False}}, {"tax_invoice_url": ""}]})
     payments_received = await db.orders.count_documents(payment_query)
-    payments_pending = await db.orders.count_documents({"payment_check_status": {"$in": ["pending", "pending_recheck"]}})
-    unpaid_orders = await db.orders.count_documents({"payment_status": "unpaid"})
+    payments_pending = await db.orders.count_documents({"payment_check_status": {"$in": ["pending", "pending_recheck"]}, **NOT_RESEND})
+    unpaid_orders = await db.orders.count_documents({"payment_status": "unpaid", **NOT_RESEND})
 
     return {
         "total_invoices": total_invoices,
@@ -5900,7 +5904,7 @@ async def telecaller_dashboard_for_admin(
 # Item Sales Analytics
 @api_router.get("/reports/item-sales")
 async def item_sales_report(date_from: Optional[str] = None, date_to: Optional[str] = None, admin=Depends(require_admin)):
-    query = {"status": {"$ne": "cancelled"}}
+    query = {"status": {"$ne": "cancelled"}, **NOT_RESEND}
     if date_from:
         query.setdefault("created_at", {})["$gte"] = date_from
     if date_to:
@@ -5939,7 +5943,7 @@ async def admin_analytics(
     period: Optional[str] = "month",
     admin=Depends(require_admin)
 ):
-    query = {"status": {"$ne": "cancelled"}}
+    query = {"status": {"$ne": "cancelled"}, **NOT_RESEND}
     # Use IST for period calculations (UTC+5:30)
     ist = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(ist)
@@ -8999,6 +9003,109 @@ def compute_order_expense(order: dict, periods: list) -> Optional[dict]:
         "total": round(base + fuel + gst, 2),
     })
     return row
+
+
+# ---------------------------------------------------------------------------
+# RTO resend: a parcel came back and the same goods are sent again on a new
+# order. The sale, payment and tax invoice belong to the original order, so the
+# resend is excluded from every sales / payment / GST total (NOT_RESEND) and
+# carries the original's payment and invoice instead of new ones.
+NOT_RESEND = {"is_resend": {"$ne": True}}
+RESEND_ROLES = ("admin", "accounts", "telecaller")
+_RESEND_KEYS = ("payment_status", "amount_paid", "balance_amount", "mode_of_payment",
+                "payment_mode_details", "payment_check_status", "payment_checked_by",
+                "payment_checked_at", "tax_invoice_url", "tally_invoice_url", "tally_bills",
+                "tally_fetched_at", "tally_fetched_by")
+
+
+class RtoResendRequest(BaseModel):
+    original: str          # order number of the order that came back, e.g. CS-2116
+    note: Optional[str] = ""
+
+
+@api_router.post("/orders/{order_id}/rto-resend")
+async def mark_rto_resend(order_id: str, req: RtoResendRequest, user=Depends(get_current_user)):
+    if user["role"] not in RESEND_ROLES:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    new = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not new:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if user["role"] == "telecaller" and new.get("telecaller_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="Only your own orders")
+    if new.get("is_resend"):
+        raise HTTPException(status_code=400, detail=f"Already marked as a resend of {new.get('resend_of')}")
+    num = (req.original or "").strip().upper()
+    if num and not num.startswith("CS-") and num.isdigit():
+        num = f"CS-{num}"
+    old = await db.orders.find_one({"order_number": num}, {"_id": 0})
+    if not old:
+        raise HTTPException(status_code=404, detail=f"Order {num or '?'} not found")
+    if old["id"] == new["id"]:
+        raise HTTPException(status_code=400, detail="An order cannot be a resend of itself")
+    if old.get("status") == "cancelled":
+        raise HTTPException(status_code=400, detail=f"{num} is cancelled - nothing was sold on it")
+    if old.get("is_resend"):
+        raise HTTPException(status_code=400, detail=f"{num} is itself a resend of {old.get('resend_of')} - pick {old.get('resend_of')}")
+    if old.get("resent_as") and old.get("resent_as") != new["order_number"]:
+        raise HTTPException(status_code=400, detail=f"{num} was already resent as {old['resent_as']}")
+    if old.get("customer_id") and new.get("customer_id") and old["customer_id"] != new["customer_id"]:
+        raise HTTPException(status_code=400, detail=f"{num} is for {old.get('customer_name')}, not {new.get('customer_name')}")
+
+    now = datetime.now(timezone.utc).isoformat()
+    gt = float(new.get("grand_total") or 0)
+    carried = round(min(gt, float(old.get("amount_paid") or 0)), 2)
+    balance = round(max(0.0, gt - carried), 2)
+    note = (req.note or "").strip()
+    upd = {
+        "is_resend": True, "resend_of": old["order_number"], "resend_of_id": old["id"],
+        "resend_by": user["name"], "resend_at": now, "resend_note": note,
+        "pre_resend_backup": {k: new.get(k) for k in _RESEND_KEYS},
+        # Paid on the original; only a difference (if the resend costs more) stays due.
+        "amount_paid": carried, "balance_amount": balance,
+        "payment_status": "full" if balance <= 0.5 else ("partial" if carried > 0 else "unpaid"),
+        "mode_of_payment": "Adjusted",
+        "payment_mode_details": f"Paid on {old['order_number']} (RTO - resent as this order)",
+        "payment_check_status": "received" if balance <= 0.5 else new.get("payment_check_status", "pending"),
+        "payment_checked_by": user["name"], "payment_checked_at": now,
+        # The parcel goes out with the original invoice - no new bill in Tally.
+        "tax_invoice_url": old.get("tax_invoice_url") or "",
+        "tally_invoice_url": old.get("tally_invoice_url") or "",
+        "tally_bills": old.get("tally_bills") or [],
+        "tally_fetched_at": now, "tally_fetched_by": f"{user['name']} (RTO resend of {old['order_number']})",
+        "updated_at": now,
+    }
+    await db.orders.update_one({"id": new["id"]}, {"$set": upd})
+    await db.orders.update_one({"id": old["id"]}, {"$set": {
+        "rto": True, "resent_as": new["order_number"], "resent_as_id": new["id"],
+        "pre_resend_flags": {k: old.get(k) for k in ("rto", "issue_note", "issue_by", "issue_at")},
+        "issue_note": old.get("issue_note") or f"RTO - goods resent as {new['order_number']}" + (f" ({note})" if note else ""),
+        "issue_by": old.get("issue_by") or user["name"], "issue_at": old.get("issue_at") or now,
+        "updated_at": now}})
+    return {"ok": True, "resend_of": old["order_number"], "amount_carried": carried, "balance": balance,
+            "invoice_attached": bool(old.get("tax_invoice_url"))}
+
+
+@api_router.post("/orders/{order_id}/rto-resend/undo")
+async def undo_rto_resend(order_id: str, user=Depends(get_current_user)):
+    if user["role"] not in ("admin", "accounts"):
+        raise HTTPException(status_code=403, detail="Not authorized")
+    new = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not new or not new.get("is_resend"):
+        raise HTTPException(status_code=400, detail="This order is not marked as a resend")
+    now = datetime.now(timezone.utc).isoformat()
+    restore = dict(new.get("pre_resend_backup") or {})
+    restore.update({"updated_at": now})
+    await db.orders.update_one({"id": new["id"]}, {"$set": restore, "$unset": {
+        "is_resend": "", "resend_of": "", "resend_of_id": "", "resend_by": "", "resend_at": "",
+        "resend_note": "", "pre_resend_backup": ""}})
+    old = await db.orders.find_one({"id": new.get("resend_of_id")}, {"_id": 0}) if new.get("resend_of_id") else None
+    if old and old.get("resent_as") == new["order_number"]:
+        prev = old.get("pre_resend_flags") or {}
+        await db.orders.update_one({"id": old["id"]}, {"$set": {
+            "rto": bool(prev.get("rto")), "issue_note": prev.get("issue_note") or "",
+            "issue_by": prev.get("issue_by") or "", "issue_at": prev.get("issue_at") or "", "updated_at": now},
+            "$unset": {"resent_as": "", "resent_as_id": "", "pre_resend_flags": ""}})
+    return {"ok": True}
 
 
 class OrderFlagsRequest(BaseModel):
