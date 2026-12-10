@@ -360,13 +360,13 @@ export default function BookShipments() {
   };
 
   // ── unassigned: find the cheapest courier, set it with one click ──
-  const findCheapest = async (o) => {
+  const findCheapest = async (o, limit = 4) => {
     const pin = o.shipping_address?.pincode;
     if (!/^\d{6}$/.test(String(pin || ""))) return toast.error("This order has no valid pincode");
     setBusy(p => ({ ...p, [o.id]: true }));
     try {
       const res = await api.get("/rates/compare", { params: { pincode: pin, weight: parseFloat(o.weight_kg), cod: !!o.is_cod, order_id: o.id } });
-      setCheapest(p => ({ ...p, [o.id]: (res.data.options || []).filter(x => x.serviceable && x.total).slice(0, 4) }));
+      setCheapest(p => ({ ...p, [o.id]: (res.data.options || []).filter(x => x.serviceable && x.total).slice(0, limit) }));
     } catch (err) {
       toast.error(err.response?.data?.detail || "Could not compare right now");
     } finally {
@@ -374,11 +374,13 @@ export default function BookShipments() {
     }
   };
 
-  const setCourier = async (o, carrier) => {
+  const setCourier = async (o, carrier, x = {}) => {
     const courier = carrier === "Amazon Shipping" ? "Amazon" : carrier;
     try {
-      await api.post("/shipments/set-courier", { order_id: o.id, courier_name: courier });
-      toast.success(`${o.order_number} → ${courier}`);
+      await api.post("/shipments/set-courier", { order_id: o.id, courier_name: courier,
+        service: x.service || null, courier_id: x.courier_id || null, rate: x.total || null });
+      toast.success(`${o.order_number} → ${courier}${x.service ? ` (${x.service})` : ""}`);
+      setCheapest(p => { const n = { ...p }; delete n[o.id]; return n; });
       load();
     } catch (err) {
       toast.error(err.response?.data?.detail || "Could not set the courier", { duration: 9000 });
@@ -509,7 +511,7 @@ export default function BookShipments() {
                       ) : (
                         <div className="flex flex-wrap gap-1">
                           {cheapest[o.id].map((x, i) => (
-                            <button key={i} type="button" onClick={() => setCourier(o, x.carrier)}
+                            <button key={i} type="button" onClick={() => setCourier(o, x.carrier, x)}
                                     title={x.warning || ""}
                                     className={`rounded-md border px-2 py-1 text-xs text-left hover:bg-accent ${i === 0 ? "border-emerald-500" : "border-border"}`}>
                               <span className="font-semibold">{i === 0 && <Trophy className="w-3 h-3 inline mr-0.5 text-emerald-600" />}{x.carrier}</span>
@@ -615,10 +617,32 @@ export default function BookShipments() {
                               <Button variant="outline" size="sm" className="text-xs h-7 text-destructive" onClick={() => cancelOne(o)} data-testid={`ship-cancel-${o.id}`}>Cancel</Button>
                             </div>
                           ) : (
-                            <Button size="sm" className="text-xs h-7" disabled={!!busy[o.id] || blocked} onClick={() => startBooking(o)} data-testid={`ship-book-${o.id}`}>
-                              {busy[o.id] ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Truck className="w-3 h-3 mr-1" />}
-                              {o.courier === "DTDC" ? "Book" : "Get Rates & Book"}
-                            </Button>
+                            <div className="flex flex-col gap-1 items-start">
+                              <div className="flex gap-1 flex-wrap">
+                                <Button size="sm" className="text-xs h-7" disabled={!!busy[o.id] || blocked} onClick={() => startBooking(o)} data-testid={`ship-book-${o.id}`}>
+                                  {busy[o.id] ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Truck className="w-3 h-3 mr-1" />}
+                                  {o.courier === "DTDC" ? "Book" : "Get Rates & Book"}
+                                </Button>
+                                <Button variant="outline" size="sm" className="text-xs h-7" disabled={!!busy[o.id]}
+                                        onClick={() => cheapest[o.id] ? setCheapest(p => { const n = { ...p }; delete n[o.id]; return n; }) : findCheapest(o, 10)}
+                                        data-testid={`ship-change-${o.id}`}>
+                                  {cheapest[o.id] ? "Close" : "Change courier"}
+                                </Button>
+                              </div>
+                              {cheapest[o.id] && (cheapest[o.id].length === 0 ? (
+                                <span className="text-xs text-destructive">No courier could be priced for this pincode</span>
+                              ) : (
+                                <div className="flex flex-wrap gap-1 max-w-[420px]">
+                                  {cheapest[o.id].map((x, i) => (
+                                    <button key={i} type="button" onClick={() => setCourier(o, x.carrier, x)} title={x.warning || ""}
+                                            className={`rounded-md border px-2 py-1 text-xs text-left hover:bg-accent ${(x.carrier === o.courier || (x.carrier === "Amazon Shipping" && o.courier === "Amazon")) ? "border-primary" : "border-border"}`}>
+                                      <span className="font-semibold">{x.carrier}</span>
+                                      <span className="text-muted-foreground"> {x.service}</span> · <span className="font-mono">{inr(x.total)}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              ))}
+                            </div>
                           )}
                         </TableCell>
                       </TableRow>

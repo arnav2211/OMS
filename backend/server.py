@@ -9918,7 +9918,7 @@ async def _compare_shiprocket(pincode: str, weight: float, cod: bool) -> list:
                      "note": "No Shiprocket courier serves this pincode"}]
         out = []
         for x in sorted(rows, key=lambda x: float(x.get("rate") or 0))[:6]:
-            out.append({"carrier": "Shiprocket", "service": x.get("courier_name") or "",
+            out.append({"carrier": "Shiprocket", "service": x.get("courier_name") or "", "courier_id": x.get("courier_company_id"),
                         "serviceable": True, "total": round(float(x.get("rate") or 0), 2),
                         "gst_note": "GST included", "eta": x.get("etd") or "",
                         "pickup": f"same day if booked before {x.get('cutoff_time')}" if x.get("cutoff_time") else "",
@@ -11158,7 +11158,7 @@ async def _compare_shipmozo(pincode: str, weight: float, cod: bool) -> list:
         rows = await _sm_rates(pincode, weight, 1000.0 if cod else 0.0, 1000.0)
         if not rows:
             return [{"carrier": "Shipmozo", "service": "", "serviceable": False, "note": "No Shipmozo courier serves this pincode"}]
-        return [{"carrier": "Shipmozo", "service": x["name"], "serviceable": True, "total": x["rate"],
+        return [{"carrier": "Shipmozo", "service": x["name"], "courier_id": x.get("courier_id"), "serviceable": True, "total": x["rate"],
                  "gst_note": "GST included", "eta": x.get("etd") or "",
                  "pickup": "auto pickup" if x.get("auto_pickup") else "pickup to be scheduled",
                  "note": f"min {x['min_weight']}" if x.get("min_weight") else ""} for x in rows[:6]]
@@ -13199,6 +13199,9 @@ async def shipments_bookable(user=Depends(get_current_user)):
 class SetCourierRequest(BaseModel):
     order_id: str
     courier_name: str
+    service: Optional[str] = None          # the exact service picked (Shiprocket / Shipmozo), e.g. "XpressBees 5Kg"
+    courier_id: Optional[int] = None
+    rate: Optional[float] = None
 
 
 @api_router.post("/shipments/set-courier")
@@ -13227,6 +13230,14 @@ async def shipments_set_courier(req: SetCourierRequest, user=Depends(get_current
         raise HTTPException(status_code=400, detail="This order has DTDC carrier risk on its invoice, so it has to go by DTDC. Edit the order to remove carrier risk first.")
     now = datetime.now(timezone.utc).isoformat()
     update = {"shipping_method": "courier", "courier_name": courier, "transporter_name": "", "updated_at": now}
+    # The exact service picked travels with the change; a provider change drops the old provider's
+    # service so a stale "wants XpressBees 5Kg" never books on its own.
+    pref = None
+    if req.courier_id and courier in ("Shiprocket", "Shipmozo"):
+        pref = {"courier_id": int(req.courier_id), "name": req.service or "", "rate": req.rate,
+                "weight_kg": order.get("weight_kg"), "quoted_at": now, "set_by": user["name"]}
+    update["shiprocket_courier"] = pref if courier == "Shiprocket" else None
+    update["shipmozo_courier"] = pref if courier == "Shipmozo" else None
     if isinstance(order.get("dispatch"), dict):
         update["dispatch.courier_name"] = courier
         update["dispatch.transporter_name"] = ""
