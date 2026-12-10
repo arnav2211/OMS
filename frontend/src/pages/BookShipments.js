@@ -30,7 +30,7 @@ const COURIERS = {
 };
 const FILTERS = ["All", "DTDC", "Amazon", "Shiprocket", "Shipmozo", "XpressBees", "Delhivery", "Delhivery B2B", "Unassigned"];
 // Neither courier has a recharge API - money is added on their own sites.
-const RECHARGE_URL = { Shiprocket: "https://app.shiprocket.in/" };
+const RECHARGE_URL = { Shiprocket: "https://app.shiprocket.in/", Shipmozo: "https://panel.shipmozo.com/" };
 const LOW_WALLET = 500;
 const inr = (n) => `₹${Number(n || 0).toFixed(2)}`;
 
@@ -405,6 +405,13 @@ export default function BookShipments() {
               </a>
             </Badge>
           )}
+          {/* Shipmozo has no balance API, so only the recharge link. */}
+          <Badge variant="outline" className="gap-1.5 py-1" data-testid="ship-sm-wallet">
+            <Wallet className="w-3.5 h-3.5" /> Shipmozo
+            <a href={RECHARGE_URL.Shipmozo} target="_blank" rel="noreferrer" className="underline flex items-center gap-0.5 font-semibold">
+              Recharge <ExternalLink className="w-3 h-3" />
+            </a>
+          </Badge>
           <Button variant="outline" size="sm" onClick={syncDtdc} data-testid="ship-dtdc-sync">
             <PackageCheck className="w-4 h-4 mr-1" /> Check Pickups
           </Button>
