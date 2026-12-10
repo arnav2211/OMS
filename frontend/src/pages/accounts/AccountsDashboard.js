@@ -93,8 +93,16 @@ export default function AccountsDashboard() {
   const [payTotalPages, setPayTotalPages] = useState(1);
 
   useEffect(() => { loadStats(); }, [period, dateFrom, dateTo]);
-  useEffect(() => { if (tab === "invoices") loadGstOrders(); }, [tab, invoicePage]);
-  useEffect(() => { if (tab === "payment") loadAllOrders(); }, [tab, payPage]);
+  // Filters run on the server, so the page count follows the filter (was: 50 rows fetched, then
+  // filtered in the browser - "1 of 24" whatever was picked).
+  const [searchDebounced, setSearchDebounced] = useState("");
+  useEffect(() => { const t = setTimeout(() => setSearchDebounced(searchTerm.trim()), 400); return () => clearTimeout(t); }, [searchTerm]);
+  const payFilterKey = [searchDebounced, payStatusFilter, checkStatusFilter, payPeriod,
+                        payPeriod === "custom" ? payDateFrom : "", payPeriod === "custom" ? payDateTo : ""].join("|");
+  useEffect(() => { setInvoicePage(1); }, [invoiceFilter]);
+  useEffect(() => { setPayPage(1); }, [payFilterKey]);
+  useEffect(() => { if (tab === "invoices") loadGstOrders(); }, [tab, invoicePage, invoiceFilter]);
+  useEffect(() => { if (tab === "payment") loadAllOrders(); }, [tab, payPage, payFilterKey]);
 
   const loadStats = async () => {
     try {
@@ -109,7 +117,9 @@ export default function AccountsDashboard() {
   const loadGstOrders = async () => {
     setInvoiceLoading(true);
     try {
-      const res = await api.get(`/orders?view_all=true&gst_only=true&page=${invoicePage}&page_size=50`);
+      const params = new URLSearchParams({ view_all: "true", gst_only: "true", page: String(invoicePage), page_size: "50" });
+      if (invoiceFilter !== "all") params.set("invoice_status", invoiceFilter);
+      const res = await api.get(`/orders?${params}`);
       setGstOrders(res.data.orders || []);
       setInvoiceTotal(res.data.total || 0);
       setInvoiceTotalPages(res.data.total_pages || 1);
@@ -119,7 +129,16 @@ export default function AccountsDashboard() {
   const loadAllOrders = async () => {
     setPaymentLoading(true);
     try {
-      const res = await api.get(`/orders?view_all=true&page=${payPage}&page_size=50`);
+      const params = new URLSearchParams({ view_all: "true", page: String(payPage), page_size: "50" });
+      // unpaid orders have nothing to check, so "All Payments" means full + partial
+      params.set("payment_status", payStatusFilter !== "all" ? payStatusFilter : "any_paid");
+      if (checkStatusFilter !== "all") params.set("check_status", checkStatusFilter);
+      if (searchDebounced) params.set("search", searchDebounced);
+      if (payPeriod === "custom") {
+        if (payDateFrom) params.set("date_from", payDateFrom);
+        if (payDateTo) params.set("date_to", payDateTo);
+      } else if (payPeriod !== "all") params.set("period", payPeriod);
+      const res = await api.get(`/orders?${params}`);
       setAllOrders(res.data.orders || []);
       setPayTotal(res.data.total || 0);
       setPayTotalPages(res.data.total_pages || 1);
@@ -202,44 +221,7 @@ export default function AccountsDashboard() {
     finally { setUpdating(p => ({ ...p, [`slip-${orderId}`]: false })); }
   };
 
-  const filteredAllOrders = allOrders.filter(o => {
-    // Hide unpaid orders — nothing to check
-    if (o.payment_status === "unpaid") return false;
-    if (payStatusFilter !== "all") {
-      const map = { "fully_paid": "full", "partial": "partial", "unpaid": "unpaid" };
-      if (o.payment_status !== (map[payStatusFilter] || payStatusFilter)) return false;
-    }
-    if (checkStatusFilter !== "all" && o.payment_check_status !== checkStatusFilter) return false;
-    if (searchTerm) {
-      const q = searchTerm.toLowerCase();
-      if (!o.order_number?.toLowerCase().includes(q) && !o.customer_name?.toLowerCase().includes(q)) return false;
-    }
-    // Date filter based on order creation date
-    if (payPeriod !== "all") {
-      const orderDate = new Date(o.created_at);
-      const now = new Date();
-      if (payPeriod === "today") {
-        const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        if (orderDate < start) return false;
-      } else if (payPeriod === "week") {
-        const start = new Date(now);
-        start.setDate(now.getDate() - now.getDay());
-        start.setHours(0, 0, 0, 0);
-        if (orderDate < start) return false;
-      } else if (payPeriod === "month") {
-        const start = new Date(now.getFullYear(), now.getMonth(), 1);
-        if (orderDate < start) return false;
-      } else if (payPeriod === "custom") {
-        if (payDateFrom && orderDate < new Date(payDateFrom)) return false;
-        if (payDateTo) {
-          const endDate = new Date(payDateTo);
-          endDate.setHours(23, 59, 59, 999);
-          if (orderDate > endDate) return false;
-        }
-      }
-    }
-    return true;
-  });
+  const filteredAllOrders = allOrders;     // filtered on the server
 
   const backendUrl = process.env.REACT_APP_BACKEND_URL;
 
@@ -324,11 +306,7 @@ export default function AccountsDashboard() {
                       {gstOrders.length === 0 && (
                         <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-8">No GST orders found</TableCell></TableRow>
                       )}
-                      {gstOrders.filter(o => {
-                        if (invoiceFilter === "uploaded") return !!o.tax_invoice_url;
-                        if (invoiceFilter === "pending") return !o.tax_invoice_url;
-                        return true;
-                      }).map(o => (
+                      {gstOrders.map(o => (
                         <TableRow key={o.id} data-testid={`invoice-row-${o.id}`}>
                           <TableCell>
                             <Link to={`/orders/${o.id}`} className="font-mono text-sm text-primary hover:underline">{o.order_number}</Link>

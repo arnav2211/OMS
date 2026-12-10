@@ -1714,6 +1714,7 @@ async def list_orders(
     shipping_method: Optional[str] = None,
     courier_name: Optional[str] = None,
     ready_to_book: Optional[bool] = False,
+    invoice_status: Optional[str] = None,     # "uploaded" | "pending" (tax invoice), for the Accounts tab
     page: int = 1,
     page_size: int = 50,
     user=Depends(get_current_user)
@@ -1762,6 +1763,13 @@ async def list_orders(
         query["$expr"] = {"$and": [{"$gt": [{"$ifNull": ["$amount_paid", 0]}, 0]}, {"$lt": [{"$ifNull": ["$amount_paid", 0]}, "$grand_total"]}]}
     elif payment_status == "unpaid":
         query["$expr"] = {"$lte": [{"$ifNull": ["$amount_paid", 0]}, 0]}
+    elif payment_status == "any_paid":          # full or partial - the Accounts payment-check list
+        query["$expr"] = {"$gt": [{"$ifNull": ["$amount_paid", 0]}, 0]}
+
+    if invoice_status == "uploaded":
+        query["tax_invoice_url"] = {"$nin": ["", None]}
+    elif invoice_status == "pending":
+        query["tax_invoice_url"] = {"$in": ["", None]}
 
     # Check status filter
     if check_status and check_status != "all":

@@ -36,6 +36,21 @@ export default function DispatchDashboard() {
 
   useEffect(() => { loadOrders(); }, []);
 
+  // Only the latest 200 dispatched orders are loaded; a search also asks the server, so an older
+  // dispatched order can still be found.
+  const [olderHits, setOlderHits] = useState([]);
+  useEffect(() => {
+    const q = dispSearch.trim();
+    if (q.length < 3) { setOlderHits([]); return; }
+    const t = setTimeout(async () => {
+      try {
+        const r = await api.get("/orders", { params: { status: "dispatched", search: q, page_size: 100, view_all: true } });
+        setOlderHits(r.data.orders || []);
+      } catch { }
+    }, 400);
+    return () => clearTimeout(t);
+  }, [dispSearch]);
+
   const loadOrders = async () => {
     try {
       const packedRes = await api.get("/orders?status=packed&page_size=200");
@@ -156,13 +171,15 @@ export default function DispatchDashboard() {
             </div>
           ) : (() => {
             const q = dispSearch.toLowerCase();
-            const filtered = q ? orders.filter(o =>
+            const local = q ? orders.filter(o =>
               o.order_number?.toLowerCase().includes(q) ||
               o.customer_name?.toLowerCase().includes(q) ||
               o.customer_phone?.some?.(p => p.includes(q)) ||
               o.customer_gst_no?.toLowerCase().includes(q) ||
               o.customer_alias?.toLowerCase().includes(q)
             ) : orders;
+            const seen = new Set(local.map(o => o.id));
+            const filtered = q ? [...local, ...olderHits.filter(o => !seen.has(o.id))] : local;
             return (
             <>
             <div className="mb-4 relative">
