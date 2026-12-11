@@ -7363,7 +7363,7 @@ def parse_amazon_buyer_pdf(raw: bytes) -> dict:
 # A small script in a signed-in Seller Central tab hands over Amazon's own
 # short-lived (5 min) S3 download link for each bulk-invoice zip. Only links to
 # Amazon's report bucket are accepted; the zip is read in memory and dropped.
-_AMZ_ZIP_HOST = "tortuga-prod-eu.s3-eu-west-1.amazonaws.com"
+_AMZ_ZIP_HOST_RE = re.compile(r"^tortuga-prod-[a-z0-9-]+\.s3[.-][a-z0-9.-]*amazonaws\.com$")
 _amz_zip_last = {"t": 0.0}
 
 
@@ -7406,7 +7406,7 @@ async def amazon_invoice_zip(request: Request):
     url = (await request.body()).decode("utf-8", "ignore").strip()[:4000]
     from urllib.parse import urlparse
     u = urlparse(url)
-    if u.scheme != "https" or u.hostname != _AMZ_ZIP_HOST or "X-Amz-Signature=" not in url:
+    if u.scheme != "https" or not _AMZ_ZIP_HOST_RE.match(u.hostname or "") or "X-Amz-Signature=" not in url:
         raise HTTPException(status_code=400, detail="Not an Amazon report link")
     if _time.time() - _amz_zip_last["t"] < 2:
         raise HTTPException(status_code=429, detail="Slow down")
