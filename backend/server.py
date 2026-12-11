@@ -112,7 +112,7 @@ def _pii_open(doc: dict) -> dict:
 
 # Need-to-know: only these roles ever see a buyer's name, street or phone.
 # Packing works from the item list and the city; it never needs the person.
-PII_ROLES = ("admin", "dispatch")
+PII_ROLES = ("admin", "dispatch", "media")
 PII_BULK_VIEWS_PER_HOUR = 30
 
 
@@ -768,10 +768,11 @@ MEDIA_ALLOWED_PREFIXES = (
     "/api/courier-status/",     # live tracking of the orders they work on
 )
 # ...plus a read-only view of all orders (as admin sees them), and dispatching.
-MEDIA_READ_PREFIXES = ("/api/orders", "/api/settings", "/api/packaging-staff", "/api/work/packed-by",
+MEDIA_READ_PREFIXES = ("/api/orders", "/api/amazon/orders", "/api/amazon/sp/status", "/api/settings", "/api/packaging-staff", "/api/work/packed-by",
                        "/api/courier-options", "/api/dtdc/track/", "/api/courier-expenses")
 MEDIA_WRITE_RE = re.compile(r"^/api/(orders/[^/]+/dispatch|upload|scan-barcode|slip-orientation|uploads/rotate"
-                            r"|courier-expenses/personal(/[^/]+)?|courier-expenses/fuel-surcharges|orders/[^/]+/flags)$")
+                            r"|courier-expenses/personal(/[^/]+)?|courier-expenses/fuel-surcharges|orders/[^/]+/flags"
+                            r"|amazon/upload-pdf|amazon/sp/sync)$")
 # Booking shipments + comparing couriers (Book Shipments / Compare Couriers pages).
 MEDIA_SHIP_RE = re.compile(r"^/api/((dtdc|amazon|shiprocket|shipmozo|xpressbees|delhivery|delhivery-b2b)/"
                            r"(check/[^/]+|bookable|preview|quote|book|bulk-book|cancel|bulk-cancel|dispatch"
@@ -7305,6 +7306,105 @@ async def generate_pi_pdf(pi_id: str, token: str = ""):
 # ═══════════════════════════════════════════════
 #  AMAZON PDF ORDERS MODULE
 # ═══════════════════════════════════════════════
+_AMZ_OID = r"(\d{3}-\d{7}-\d{7})"
+
+
+def _amz_pdf_pages(raw: bytes) -> str:
+    from pypdf import PdfReader
+    import io as _io
+    r = PdfReader(_io.BytesIO(raw))
+    return "\n".join((pg.extract_text() or "") for pg in r.pages).replace("\ufb00", "ff").replace("\ufb01", "fi")
+
+
+def _amz_clean_lines(block: str) -> list:
+    out = []
+    for ln in block.split("\n"):
+        ln = " ".join(ln.split())
+        if not ln or ln in ("IN", "India") or ln.startswith(("State/UT Code", "Place of", "COD")):
+            continue
+        if out and ln.lower() == out[-1].lower():
+            continue                      # invoices print the name twice
+        out.append(ln)
+    return out
+
+
+def parse_amazon_buyer_pdf(raw: bytes) -> dict:
+    """Buyer name / street / pincode / phone per Amazon order id, from either
+    the Seller Central packing slip ("Ship to:" ... "Order ID:") or Amazon's
+    tax invoice ("Order Number:" ... "Shipping Address :"). Only buyer details
+    are read - items, totals and status keep coming from the seller API."""
+    text = _amz_pdf_pages(raw)
+    found = {}
+    # Packing slip
+    for m in re.finditer(r"Ship to:\s*\n(.*?)Order ID:\s*" + _AMZ_OID, text, re.S):
+        block, oid = m.group(1), m.group(2)
+        ph = re.search(r"Phone\s*:\s*(\+?[\d ]{10,15})", block)
+        block = re.split(r"Phone\s*:", block)[0]
+        lines = _amz_clean_lines(block)
+        if len(lines) >= 2 and oid not in found:
+            found[oid] = {"name": lines[0], "lines": lines[1:], "phone": re.sub(r"\D", "", ph.group(1))[-10:] if ph else ""}
+    # Tax invoice (one chunk per invoice, several may share a page)
+    for chunk in re.split(r"Tax Invoice/Bill of Supply", text):
+        om = re.search(r"Order Number\s*:\s*" + _AMZ_OID, chunk)
+        am = re.search(r"Shipping Address\s*:\s*\n(.*?)(?:State/UT Code|Place of supply|$)", chunk, re.S)
+        if not om or not am or om.group(1) in found:
+            continue
+        lines = _amz_clean_lines(am.group(1))
+        if len(lines) >= 2:
+            found[om.group(1)] = {"name": lines[0], "lines": lines[1:], "phone": ""}
+    for v in found.values():
+        pins = re.findall(r"\b(\d{6})\b", " ".join(v["lines"]))
+        v["pincode"] = pins[-1] if pins else ""
+        v["address"] = ", ".join(v["lines"])
+    return found
+
+
+@api_router.post("/amazon/upload-pdf")
+async def upload_amazon_pdf(file: UploadFile = File(...), user=Depends(get_current_user)):
+    """Fill in the buyer details the seller API does not give (name, street,
+    phone) on orders the API already synced. Never creates orders."""
+    if user["role"] not in ["admin", "media", "dispatch", "packaging"]:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    raw = await file.read()
+    if len(raw) > 40 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="PDF too large")
+    try:
+        parsed = parse_amazon_buyer_pdf(raw)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not read the PDF: {e}")
+    if not parsed:
+        raise HTTPException(status_code=400, detail="No Amazon orders with a buyer address found in this PDF. Upload the packing slip or the Amazon tax invoice PDF.")
+    now = datetime.now(timezone.utc).isoformat()
+    res = {"found": len(parsed), "updated": [], "not_synced": [], "pin_mismatch": []}
+    for oid, p in parsed.items():
+        o = await db.amazon_orders.find_one({"amazon_order_id": oid}, {"_id": 0})
+        if not o:
+            res["not_synced"].append(oid)
+            continue
+        public = o.get("address_public") or _pii_dec(o.get("address") or "")
+        api_pin = (re.findall(r"\b(\d{6})\b", public or "") or [""])[-1]
+        if api_pin and p["pincode"] and api_pin != p["pincode"]:
+            res["pin_mismatch"].append(f"{o.get('am_order_number')} ({oid}): PDF {p['pincode']} vs Amazon {api_pin}")
+            continue
+        upd = {"customer_name": _pii_enc(p["name"]), "address": _pii_enc(p["address"]),
+               "address_public": public, "has_buyer_pii": True, "pdf_enriched": True,
+               "pdf_enriched_at": now, "pdf_enriched_by": user["name"], "updated_at": now,
+               "buyer_pincode": p["pincode"] or api_pin}
+        if p["phone"]:
+            upd["phone"] = _pii_enc(p["phone"])
+        if o.get("ship_type") == "self_ship" and p["phone"] and not (o.get("ship_to") or {}).get("line1"):
+            cm = re.match(r"\s*(.*?),\s*(.*?)\s*-\s*\d{6}", public or "")
+            upd["ship_to"] = {"name": _pii_enc(p["name"]), "line1": _pii_enc(", ".join(l for l in p["lines"][:-1]) or p["address"]),
+                              "city": cm.group(1) if cm else "", "state": cm.group(2) if cm else "",
+                              "pincode": p["pincode"] or api_pin, "phone": _pii_enc(p["phone"]),
+                              "entered_by": f"{user['name']} (PDF)", "entered_at": now}
+        unset = {"pii_purged_at": ""}
+        await db.amazon_orders.update_one({"id": o["id"]}, {"$set": upd, "$unset": unset})
+        res["updated"].append(o.get("am_order_number") or oid)
+    await _sec_log("amazon_pdf_enriched", user=user.get("username") or user["name"], count=len(res["updated"]))
+    return res
+
+
 async def get_next_am_number():
     """Get next AM-XXXX order number."""
     counter = await db.amazon_counter.find_one_and_update(
@@ -7444,7 +7544,7 @@ async def set_amazon_item_formulation(order_id: str, req: AmazonItemFormulationR
 
 @api_router.get("/amazon/orders")
 async def list_amazon_orders(user=Depends(get_current_user)):
-    if user["role"] not in ["admin", "packaging", "dispatch"]:
+    if user["role"] not in ["admin", "packaging", "dispatch", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     orders = [_pii_open(o) for o in await db.amazon_orders.find({}, {"_id": 0}).sort("created_at", -1).to_list(5000)]
     if user["role"] not in PII_ROLES:
@@ -7458,7 +7558,7 @@ async def list_amazon_orders(user=Depends(get_current_user)):
 
 @api_router.get("/amazon/orders/{order_id}")
 async def get_amazon_order(order_id: str, user=Depends(get_current_user)):
-    if user["role"] not in ["admin", "packaging", "dispatch"]:
+    if user["role"] not in ["admin", "packaging", "dispatch", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     order = await db.amazon_orders.find_one({"id": order_id}, {"_id": 0})
     if not order:
@@ -14748,7 +14848,10 @@ async def _spapi_sync(lookback_hours: Optional[int] = None) -> dict:
                 res["updated"] += 1
             await db.amazon_orders.update_one({"id": existing["id"]}, {"$set": upd})
         res["alerts"] = await _spapi_shipby_alerts(now)
-        res["purged"] = await _pii_purge(now)
+        # Buyer details are kept: the business needs repeat-customer and
+        # where-from history (owner's decision, Dec 2026). _pii_purge is no
+        # longer called; the data stays encrypted at rest.
+        res["purged"] = 0
         await db.settings.update_one({"_id": "spapi_sync"}, {"$set": {
             "last_run": now.isoformat(), "last_result": {k: (v if isinstance(v, int) else len(v)) for k, v in res.items()},
             "last_error": ""}}, upsert=True)
@@ -14830,7 +14933,7 @@ async def _spapi_shipby_alerts(now: datetime) -> list:
 @api_router.post("/amazon/sp/sync")
 async def spapi_sync_now(hours: int = 0, user=Depends(get_current_user)):
     """Pull from Amazon right now. `hours` widens the look-back (admin catch-up)."""
-    if user["role"] not in ["admin", "packaging", "dispatch"]:
+    if user["role"] not in ["admin", "packaging", "dispatch", "media"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     return await _spapi_sync(min(max(hours, 0), 24 * 30) or None)
 

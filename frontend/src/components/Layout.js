@@ -89,6 +89,7 @@ const NAV_ITEMS = {
     { label: "Stickers", icon: Tag, path: "/" },
     { label: "Product Documents", icon: Files, path: "/documents" },
     { label: "All Orders", icon: ClipboardList, path: "/all-orders" },
+    { label: "Amazon Orders", icon: ShoppingBag, path: "/amazon-orders" },
     { label: "Compare Couriers", icon: Layers, path: "/compare-rates" },
     { label: "Book Shipments", icon: Rocket, path: "/book-shipments" },
     { label: "Courier Expenses", icon: IndianRupee, path: "/courier-expenses" },

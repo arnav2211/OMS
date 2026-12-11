@@ -10,7 +10,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { RefreshCw, Search, Trash2 } from "lucide-react";
+import { RefreshCw, Search, Trash2, Upload } from "lucide-react";
 import { COURIER_DROPDOWN } from "@/lib/courierTracking";
 import { courierLabel } from "@/lib/courierLabel";
 
@@ -50,6 +50,36 @@ export default function AmazonOrders() {
 
   const [sp, setSp] = useState(null);
   const [syncing, setSyncing] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const canUploadPdf = ["admin", "media", "dispatch", "packaging"].includes(user?.role);
+  // Amazon's API gives items and city/PIN only; the packing slip or tax-invoice
+  // PDF fills in buyer name, street address and phone on already-synced orders.
+  const uploadBuyerPdf = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!files.length) return;
+    setPdfBusy(true);
+    let updated = 0;
+    const notSynced = [], mismatch = [];
+    try {
+      for (const f of files) {
+        const fd = new FormData();
+        fd.append("file", f);
+        try {
+          const r = await api.post("/amazon/upload-pdf", fd, { headers: { "Content-Type": "multipart/form-data" } });
+          updated += r.data.updated.length;
+          notSynced.push(...r.data.not_synced);
+          mismatch.push(...r.data.pin_mismatch);
+        } catch (err) {
+          toast.error(`${f.name}: ${err.response?.data?.detail || "upload failed"}`);
+        }
+      }
+      if (updated) toast.success(`Buyer details added to ${updated} order${updated === 1 ? "" : "s"}`);
+      if (notSynced.length) toast.warning(`${notSynced.length} order(s) in the PDF are not synced yet - press Sync from Amazon, then upload again: ${notSynced.slice(0, 5).join(", ")}${notSynced.length > 5 ? "..." : ""}`, { duration: 10000 });
+      if (mismatch.length) toast.error(`PIN code did not match, skipped: ${mismatch.join("; ")}`, { duration: 15000 });
+      loadOrders();
+    } finally { setPdfBusy(false); }
+  };
   const loadSp = async () => { try { const r = await api.get("/amazon/sp/status"); setSp(r.data); } catch { /* optional */ } };
   const syncAmazon = async () => {
     setSyncing(true);
@@ -99,7 +129,7 @@ export default function AmazonOrders() {
     if (shipTypeFilter !== "all" && o.ship_type !== shipTypeFilter) return false;
     if (search) {
       const q = search.toLowerCase();
-      return o.am_order_number?.toLowerCase().includes(q) || o.amazon_order_id?.toLowerCase().includes(q) || o.customer_name?.toLowerCase().includes(q);
+      return o.am_order_number?.toLowerCase().includes(q) || o.amazon_order_id?.toLowerCase().includes(q) || o.customer_name?.toLowerCase().includes(q) || (o.address_public || "").toLowerCase().includes(q);
     }
     return true;
   });
@@ -115,6 +145,13 @@ export default function AmazonOrders() {
               {sp.pending_schedule > 0 && <span className="ml-2 text-amber-600 font-medium">{sp.pending_schedule} to schedule pickup</span>}
               {sp.last_error && <span className="ml-2 text-red-600">sync error</span>}
             </span>
+          )}
+          {canUploadPdf && (
+            <label className={`inline-flex items-center h-9 px-3 rounded-md border text-sm font-medium cursor-pointer hover:bg-accent ${pdfBusy ? "opacity-60 pointer-events-none" : ""}`}
+              title="Upload Amazon packing slips or tax invoices (PDF) to add buyer name, address and phone" data-testid="amazon-pdf-upload">
+              <Upload className="w-4 h-4 mr-2" /> {pdfBusy ? "Reading PDF..." : "Upload buyer PDF"}
+              <input type="file" accept="application/pdf" multiple className="hidden" onChange={uploadBuyerPdf} />
+            </label>
           )}
           {sp?.configured && (
             <Button variant="outline" onClick={syncAmazon} disabled={syncing} data-testid="amazon-sync-btn">
@@ -213,7 +250,7 @@ export default function AmazonOrders() {
                         </div>
                       )}
                     </TableCell>
-                    <TableCell className="text-sm">{o.customer_name}</TableCell>
+                    <TableCell className="text-sm">{o.customer_name}{o.address_public && <div className="text-xs text-muted-foreground">{o.address_public}</div>}</TableCell>
                     <TableCell className="text-sm font-mono">{"\u20B9"}{o.grand_total?.toLocaleString("en-IN")}</TableCell>
                     <TableCell className="text-sm whitespace-nowrap">
                       {o.shipping_method === "amazon" ? "Amazon" : courierLabel(o)}
