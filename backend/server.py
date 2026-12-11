@@ -7359,6 +7359,66 @@ def parse_amazon_buyer_pdf(raw: bytes) -> dict:
     return found
 
 
+async def _amazon_mark_repeats() -> int:
+    """Group Amazon orders by buyer - same phone, same name + PIN, or same
+    street + PIN - and mark every order in a group of 2+ as a repeat customer
+    (repeat_n = which order this is for that buyer, repeat_orders = all of them)."""
+    docs = await db.amazon_orders.find({"status": {"$ne": "cancelled"}}, {
+        "_id": 0, "id": 1, "am_order_number": 1, "created_at": 1, "customer_name": 1, "address": 1,
+        "phone": 1, "address_public": 1, "buyer_pincode": 1, "ship_to": 1,
+        "repeat_customer": 1, "repeat_n": 1, "repeat_orders": 1}).to_list(20000)
+    parent = {d["id"]: d["id"] for d in docs}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    seen, why = {}, {}
+    for d in docs:
+        name = _pii_dec(d.get("customer_name") or "")
+        addr = _pii_dec(d.get("address") or "")
+        phone = re.sub(r"\D", "", _pii_dec(d.get("phone") or "") or _pii_dec((d.get("ship_to") or {}).get("phone") or ""))[-10:]
+        pin = d.get("buyer_pincode") or (re.findall(r"\b(\d{6})\b", d.get("address_public") or addr or "") or [""])[-1]
+        keys = []
+        if len(phone) == 10:
+            keys.append(("phone", phone))
+        nm = re.sub(r"[^a-z]", "", name.lower())
+        if pin and len(nm) >= 3 and not nm.startswith("amazoncustomer"):
+            keys.append(("name", nm + pin))
+        street = re.sub(r"[^a-z0-9]", "", addr.lower())[:30]
+        if pin and len(street) >= 12 and not name.lower().startswith("amazon customer"):
+            keys.append(("address", street + pin))
+        for k in keys:
+            if k in seen:
+                a, b = find(seen[k]), find(d["id"])
+                if a != b:
+                    parent[b] = a
+                why.setdefault(d["id"], set()).add(k[0])
+                why.setdefault(seen[k], set()).add(k[0])
+            else:
+                seen[k] = d["id"]
+    groups = {}
+    for d in docs:
+        groups.setdefault(find(d["id"]), []).append(d)
+    changed = 0
+    for g in groups.values():
+        g.sort(key=lambda d: d.get("created_at") or "")
+        nums = [d.get("am_order_number") for d in g]
+        for i, d in enumerate(g):
+            if len(g) > 1:
+                new = {"repeat_customer": True, "repeat_n": i + 1, "repeat_orders": nums,
+                       "repeat_match": sorted(why.get(d["id"], []))}
+                if any(d.get(k) != new[k] for k in ("repeat_customer", "repeat_n", "repeat_orders")):
+                    await db.amazon_orders.update_one({"id": d["id"]}, {"$set": new})
+                    changed += 1
+            elif d.get("repeat_customer"):
+                await db.amazon_orders.update_one({"id": d["id"]}, {"$unset": {
+                    "repeat_customer": "", "repeat_n": "", "repeat_orders": "", "repeat_match": ""}})
+                changed += 1
+    return changed
+
+
 @api_router.post("/amazon/upload-pdf")
 async def upload_amazon_pdf(file: UploadFile = File(...), user=Depends(get_current_user)):
     """Fill in the buyer details the seller API does not give (name, street,
@@ -7402,6 +7462,8 @@ async def upload_amazon_pdf(file: UploadFile = File(...), user=Depends(get_curre
         await db.amazon_orders.update_one({"id": o["id"]}, {"$set": upd, "$unset": unset})
         res["updated"].append(o.get("am_order_number") or oid)
     await _sec_log("amazon_pdf_enriched", user=user.get("username") or user["name"], count=len(res["updated"]))
+    if res["updated"]:
+        await _amazon_mark_repeats()
     return res
 
 
@@ -14856,6 +14918,11 @@ async def _spapi_sync(lookback_hours: Optional[int] = None) -> dict:
         # where-from history (owner's decision, Dec 2026). _pii_purge is no
         # longer called; the data stays encrypted at rest.
         res["purged"] = 0
+        if res.get("created"):
+            try:
+                await _amazon_mark_repeats()
+            except Exception as e:
+                logging.error(f"amazon repeat marking: {e}")
         await db.settings.update_one({"_id": "spapi_sync"}, {"$set": {
             "last_run": now.isoformat(), "last_result": {k: (v if isinstance(v, int) else len(v)) for k, v in res.items()},
             "last_error": ""}}, upsert=True)

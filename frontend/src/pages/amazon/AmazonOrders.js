@@ -149,7 +149,8 @@ export default function AmazonOrders() {
   const filtered = orders.filter(o => {
     if (pickupView && !PICKUP_VIEWS[pickupView].some(x => x.id === o.id)) return false;
     if (statusFilter !== "all" && o.status !== statusFilter) return false;
-    if (shipTypeFilter !== "all" && o.ship_type !== shipTypeFilter) return false;
+    if (shipTypeFilter === "repeat") { if (!o.repeat_customer) return false; }
+    else if (shipTypeFilter !== "all" && o.ship_type !== shipTypeFilter) return false;
     if (search) {
       const q = search.toLowerCase();
       return o.am_order_number?.toLowerCase().includes(q) || o.amazon_order_id?.toLowerCase().includes(q) || o.customer_name?.toLowerCase().includes(q) || (o.address_public || "").toLowerCase().includes(q);
@@ -232,11 +233,12 @@ export default function AmazonOrders() {
           </SelectContent>
         </Select>
         <Select value={shipTypeFilter} onValueChange={setShipTypeFilter}>
-          <SelectTrigger className="w-32 h-9" data-testid="amazon-ship-filter"><SelectValue /></SelectTrigger>
+          <SelectTrigger className="w-40 h-9" data-testid="amazon-ship-filter"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">All Types</SelectItem>
             <SelectItem value="easy_ship">Easy Ship</SelectItem>
             <SelectItem value="self_ship">Self Ship</SelectItem>
+            <SelectItem value="repeat">Repeat customers</SelectItem>
           </SelectContent>
         </Select>
         <Button variant="outline" size="sm" onClick={loadOrders}><RefreshCw className="w-4 h-4" /></Button>
@@ -280,7 +282,11 @@ export default function AmazonOrders() {
                         </div>
                       )}
                     </TableCell>
-                    <TableCell className="text-sm">{o.customer_name}{o.address_public && <div className="text-xs text-muted-foreground">{o.address_public}</div>}</TableCell>
+                    <TableCell className="text-sm">{o.customer_name}{o.repeat_customer && (
+                      <Badge variant="outline" className="ml-1.5 border-emerald-400 text-emerald-700 text-[10px] px-1.5 py-0" title={`Same buyer (${(o.repeat_match || []).join(", ") || "match"}): ${(o.repeat_orders || []).join(", ")}`} data-testid="amazon-repeat-badge">
+                        Repeat · {o.repeat_n}/{(o.repeat_orders || []).length}
+                      </Badge>
+                    )}{o.address_public && <div className="text-xs text-muted-foreground">{o.address_public}</div>}</TableCell>
                     <TableCell className="text-sm font-mono">{"\u20B9"}{o.grand_total?.toLocaleString("en-IN")}</TableCell>
                     <TableCell className="text-sm whitespace-nowrap">
                       {o.shipping_method === "amazon" ? "Amazon" : courierLabel(o)}
