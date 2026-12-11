@@ -104,12 +104,13 @@ export default function OrderDetail() {
   const [resendOpen, setResendOpen] = useState(false);
   const [resendOf, setResendOf] = useState("");
   const [resendNote, setResendNote] = useState("");
+  const [resendReason, setResendReason] = useState("rto");
   const [resendBusy, setResendBusy] = useState(false);
   const submitResend = async () => {
     setResendBusy(true);
     try {
-      const r = await api.post(`/orders/${id}/rto-resend`, { original: resendOf, note: resendNote });
-      toast.success(`Marked as RTO resend of ${r.data.resend_of}` + (r.data.balance > 0 ? ` - Rs ${r.data.balance} still due` : ""));
+      const r = await api.post(`/orders/${id}/rto-resend`, { original: resendOf, note: resendNote, reason: resendReason });
+      toast.success(`Marked as resend of ${r.data.resend_of}` + (r.data.balance > 0 ? ` - Rs ${r.data.balance} still due` : ""));
       setResendOpen(false);
       loadOrder();
     } catch (e) {
@@ -563,7 +564,7 @@ export default function OrderDetail() {
             <Button variant="outline" size="sm" onClick={() => {
               const m = String(order.remark || "").match(/rto\D{0,20}(\d{3,5})/i);
               setResendOf(m ? `CS-${m[1]}` : ""); setResendOpen(o => !o);
-            }} data-testid="rto-resend-btn"><RotateCcw className="w-4 h-4 mr-1" /> RTO resend</Button>
+            }} data-testid="rto-resend-btn"><RotateCcw className="w-4 h-4 mr-1" /> Resend (RTO/damaged)</Button>
           )}
           {(user?.role === "admin" || user?.role === "telecaller") && (
             <Button variant="outline" size="sm" onClick={() => navigate(`/create-order?duplicate=${id}`)} data-testid="duplicate-order-btn"><Copy className="w-4 h-4 mr-1" /> Duplicate</Button>
@@ -592,9 +593,16 @@ export default function OrderDetail() {
 
       {resendOpen && (
         <div className="rounded-lg border border-orange-300 bg-orange-50 dark:bg-orange-950/20 p-3 space-y-2 text-sm" data-testid="rto-resend-form">
-          <div className="font-medium">This order re-sends goods from an order that came back (RTO)</div>
-          <div className="text-xs text-muted-foreground">The original keeps the sale, payment and invoice. This order is marked paid from it, gets the same invoice, is flagged RTO on the original, and is left out of sales, payment and GST totals.</div>
+          <div className="font-medium">This order re-sends goods of an earlier order (parcel came back, or goods arrived damaged)</div>
+          <div className="text-xs text-muted-foreground">The original keeps the sale, payment and invoice. This order is marked paid from it, gets the same invoice, the original is flagged RTO / Damaged, and this order is left out of sales, payment and GST totals.</div>
           <div className="flex flex-wrap items-center gap-2">
+            <Select value={resendReason} onValueChange={setResendReason}>
+              <SelectTrigger className="h-8 w-44" data-testid="rto-resend-reason"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="rto">RTO (came back)</SelectItem>
+                <SelectItem value="damaged">Damaged - replacement</SelectItem>
+              </SelectContent>
+            </Select>
             <Input value={resendOf} onChange={e => setResendOf(e.target.value)} placeholder="Original order no. e.g. CS-2116" className="h-8 w-56" data-testid="rto-resend-original" />
             <Input value={resendNote} onChange={e => setResendNote(e.target.value)} placeholder="Note (optional)" className="h-8 w-64" />
             <Button size="sm" className="h-8" onClick={submitResend} disabled={resendBusy || !resendOf.trim()} data-testid="rto-resend-submit">{resendBusy ? "Saving..." : "Mark as resend"}</Button>
@@ -604,13 +612,13 @@ export default function OrderDetail() {
       )}
       {order.is_resend && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-orange-300 bg-orange-50 dark:bg-orange-950/20 p-3 text-sm" data-testid="rto-resend-banner">
-          <span><b>RTO resend</b> of {order.resend_of_id ? <Link className="underline font-semibold" to={`/orders/${order.resend_of_id}`}>{order.resend_of}</Link> : order.resend_of}. Payment and invoice are carried from the original; this order is not counted in sales, payment or GST totals.{order.resend_note ? ` Note: ${order.resend_note}` : ""}{order.resend_by ? ` (by ${order.resend_by})` : ""}</span>
+          <span><b>{order.resend_reason === "damaged" ? "Replacement (damaged goods)" : "RTO resend"}</b> of {order.resend_of_id ? <Link className="underline font-semibold" to={`/orders/${order.resend_of_id}`}>{order.resend_of}</Link> : order.resend_of}. Payment and invoice are carried from the original; this order is not counted in sales, payment or GST totals.{order.resend_note ? ` Note: ${order.resend_note}` : ""}{order.resend_by ? ` (by ${order.resend_by})` : ""}</span>
           {["admin", "accounts"].includes(user?.role) && <Button size="sm" variant="outline" className="h-7" onClick={undoResend} data-testid="rto-resend-undo">Undo</Button>}
         </div>
       )}
       {order.resent_as && (
         <div className="rounded-lg border border-orange-300 bg-orange-50 dark:bg-orange-950/20 p-3 text-sm" data-testid="rto-resent-as-banner">
-          <b>RTO</b> - this parcel came back and was resent as {order.resent_as_id ? <Link className="underline font-semibold" to={`/orders/${order.resent_as_id}`}>{order.resent_as}</Link> : order.resent_as}.
+          <b>{order.resent_reason === "damaged" ? "Damaged" : "RTO"}</b> - {order.resent_reason === "damaged" ? "replacement sent as " : "this parcel came back and was resent as "}{order.resent_as_id ? <Link className="underline font-semibold" to={`/orders/${order.resent_as_id}`}>{order.resent_as}</Link> : order.resent_as}.
         </div>
       )}
 

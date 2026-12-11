@@ -9121,6 +9121,7 @@ _RESEND_KEYS = ("payment_status", "amount_paid", "balance_amount", "mode_of_paym
 class RtoResendRequest(BaseModel):
     original: str          # order number of the order that came back, e.g. CS-2116
     note: Optional[str] = ""
+    reason: str = "rto"    # "rto" (parcel came back) | "damaged" (replacement for damaged goods)
 
 
 @api_router.post("/orders/{order_id}/rto-resend")
@@ -9156,7 +9157,9 @@ async def mark_rto_resend(order_id: str, req: RtoResendRequest, user=Depends(get
     carried = round(min(gt, float(old.get("amount_paid") or 0)), 2)
     balance = round(max(0.0, gt - carried), 2)
     note = (req.note or "").strip()
+    reason = "damaged" if (req.reason or "").lower().startswith("dam") else "rto"
     upd = {
+        "resend_reason": reason,
         "is_resend": True, "resend_of": old["order_number"], "resend_of_id": old["id"],
         "resend_by": user["name"], "resend_at": now, "resend_note": note,
         "pre_resend_backup": {k: new.get(k) for k in _RESEND_KEYS},
@@ -9164,7 +9167,7 @@ async def mark_rto_resend(order_id: str, req: RtoResendRequest, user=Depends(get
         "amount_paid": carried, "balance_amount": balance,
         "payment_status": "full" if balance <= 0.5 else ("partial" if carried > 0 else "unpaid"),
         "mode_of_payment": "Adjusted",
-        "payment_mode_details": f"Paid on {old['order_number']} (RTO - resent as this order)",
+        "payment_mode_details": f"Paid on {old['order_number']} ({'RTO' if reason == 'rto' else 'damaged goods'} - resent as this order)",
         "payment_check_status": "received" if balance <= 0.5 else new.get("payment_check_status", "pending"),
         "payment_checked_by": user["name"], "payment_checked_at": now,
         # The parcel goes out with the original invoice - no new bill in Tally.
@@ -9176,9 +9179,10 @@ async def mark_rto_resend(order_id: str, req: RtoResendRequest, user=Depends(get
     }
     await db.orders.update_one({"id": new["id"]}, {"$set": upd})
     await db.orders.update_one({"id": old["id"]}, {"$set": {
-        "rto": True, "resent_as": new["order_number"], "resent_as_id": new["id"],
-        "pre_resend_flags": {k: old.get(k) for k in ("rto", "issue_note", "issue_by", "issue_at")},
-        "issue_note": old.get("issue_note") or f"RTO - goods resent as {new['order_number']}" + (f" ({note})" if note else ""),
+        reason: True, "resent_as": new["order_number"], "resent_as_id": new["id"], "resent_reason": reason,
+        "pre_resend_flags": {k: old.get(k) for k in ("rto", "damaged", "issue_note", "issue_by", "issue_at")},
+        "issue_note": old.get("issue_note") or (("RTO - goods resent as " if reason == "rto" else "Damaged - replacement sent as ")
+                                                 + new["order_number"]) + (f" ({note})" if note else ""),
         "issue_by": old.get("issue_by") or user["name"], "issue_at": old.get("issue_at") or now,
         "updated_at": now}})
     return {"ok": True, "resend_of": old["order_number"], "amount_carried": carried, "balance": balance,
@@ -9197,14 +9201,14 @@ async def undo_rto_resend(order_id: str, user=Depends(get_current_user)):
     restore.update({"updated_at": now})
     await db.orders.update_one({"id": new["id"]}, {"$set": restore, "$unset": {
         "is_resend": "", "resend_of": "", "resend_of_id": "", "resend_by": "", "resend_at": "",
-        "resend_note": "", "pre_resend_backup": ""}})
+        "resend_note": "", "resend_reason": "", "pre_resend_backup": ""}})
     old = await db.orders.find_one({"id": new.get("resend_of_id")}, {"_id": 0}) if new.get("resend_of_id") else None
     if old and old.get("resent_as") == new["order_number"]:
         prev = old.get("pre_resend_flags") or {}
         await db.orders.update_one({"id": old["id"]}, {"$set": {
-            "rto": bool(prev.get("rto")), "issue_note": prev.get("issue_note") or "",
+            "rto": bool(prev.get("rto")), "damaged": bool(prev.get("damaged")), "issue_note": prev.get("issue_note") or "",
             "issue_by": prev.get("issue_by") or "", "issue_at": prev.get("issue_at") or "", "updated_at": now},
-            "$unset": {"resent_as": "", "resent_as_id": "", "pre_resend_flags": ""}})
+            "$unset": {"resent_as": "", "resent_as_id": "", "resent_reason": "", "pre_resend_flags": ""}})
     return {"ok": True}
 
 
