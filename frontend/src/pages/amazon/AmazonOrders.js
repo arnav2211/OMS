@@ -54,10 +54,33 @@ export default function AmazonOrders() {
   const canUploadPdf = ["admin", "media", "dispatch", "packaging"].includes(user?.role);
   // Amazon's API gives items and city/PIN only; the packing slip or tax-invoice
   // PDF fills in buyer name, street address and phone on already-synced orders.
-  const uploadBuyerPdf = async (e) => {
+  const [dragOver, setDragOver] = useState(false);
+  const uploadBuyerPdf = (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = "";
-    if (!files.length) return;
+    sendBuyerPdfs(files);
+  };
+  const isFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+  const onDragOver = (e) => {
+    if (!canUploadPdf || !isFileDrag(e)) return;
+    e.preventDefault();
+    if (!dragOver) setDragOver(true);
+  };
+  const onDragLeave = (e) => {
+    if (e.currentTarget.contains(e.relatedTarget)) return;
+    setDragOver(false);
+  };
+  const onDrop = (e) => {
+    if (!canUploadPdf || !isFileDrag(e)) return;
+    e.preventDefault();
+    setDragOver(false);
+    const all = Array.from(e.dataTransfer.files || []);
+    const pdfs = all.filter(f => f.type === "application/pdf" || /\.pdf$/i.test(f.name));
+    if (pdfs.length < all.length) toast.error("Only PDF files can be uploaded here");
+    sendBuyerPdfs(pdfs);
+  };
+  const sendBuyerPdfs = async (files) => {
+    if (!files.length || pdfBusy) return;
     setPdfBusy(true);
     let updated = 0;
     const notSynced = [], mismatch = [];
@@ -135,7 +158,14 @@ export default function AmazonOrders() {
   });
 
   return (
-    <div className="space-y-4" data-testid="amazon-orders-page">
+    <div className="space-y-4 relative" data-testid="amazon-orders-page" onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+      {dragOver && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-primary/10 border-4 border-dashed border-primary" data-testid="amazon-pdf-dropzone">
+          <div className="rounded-lg bg-background px-6 py-4 shadow-lg text-lg font-semibold flex items-center gap-2">
+            <Upload className="w-5 h-5" /> Drop Amazon invoice / packing slip PDFs to add buyer details
+          </div>
+        </div>
+      )}
       <div className="flex items-center justify-between flex-wrap gap-2">
         <h1 className="text-xl font-bold">Amazon Orders</h1>
         <div className="flex items-center gap-2 flex-wrap">
@@ -148,7 +178,7 @@ export default function AmazonOrders() {
           )}
           {canUploadPdf && (
             <label className={`inline-flex items-center h-9 px-3 rounded-md border text-sm font-medium cursor-pointer hover:bg-accent ${pdfBusy ? "opacity-60 pointer-events-none" : ""}`}
-              title="Upload Amazon packing slips or tax invoices (PDF) to add buyer name, address and phone" data-testid="amazon-pdf-upload">
+              title="Upload or drag-and-drop Amazon packing slips / tax invoices (PDF) anywhere on this page to add buyer name, address and phone" data-testid="amazon-pdf-upload">
               <Upload className="w-4 h-4 mr-2" /> {pdfBusy ? "Reading PDF..." : "Upload buyer PDF"}
               <input type="file" accept="application/pdf" multiple className="hidden" onChange={uploadBuyerPdf} />
             </label>
