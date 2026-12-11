@@ -1,0 +1,23 @@
+# Quick PI — fully independent of the OMS: its own Mongo, its own volume,
+# its own network. Nothing here can read or write OMS data.
+services:
+  fieldpi-mongo:
+    image: mongo:7
+    container_name: fieldpi-mongo
+    restart: unless-stopped
+    volumes:
+      - fieldpi_data:/data/db
+
+  fieldpi:
+    build: ./backend
+    container_name: fieldpi
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    depends_on:
+      - fieldpi-mongo
+    ports:
+      - "127.0.0.1:8090:8090"   # reachable only through nginx
+
+volumes:
+  fieldpi_data:
