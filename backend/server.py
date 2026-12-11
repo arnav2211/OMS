@@ -768,7 +768,7 @@ MEDIA_ALLOWED_PREFIXES = (
     "/api/courier-status/",     # live tracking of the orders they work on
 )
 # ...plus a read-only view of all orders (as admin sees them), and dispatching.
-MEDIA_READ_PREFIXES = ("/api/orders", "/api/amazon/orders", "/api/amazon/sp/status", "/api/settings", "/api/packaging-staff", "/api/work/packed-by",
+MEDIA_READ_PREFIXES = ("/api/orders", "/api/amazon/orders", "/api/amazon/sp/status", "/api/amazon/history/status", "/api/settings", "/api/packaging-staff", "/api/work/packed-by",
                        "/api/courier-options", "/api/dtdc/track/", "/api/courier-expenses")
 MEDIA_WRITE_RE = re.compile(r"^/api/(orders/[^/]+/dispatch|upload|scan-barcode|slip-orientation|uploads/rotate"
                             r"|courier-expenses/personal(/[^/]+)?|courier-expenses/fuel-surcharges|orders/[^/]+/flags"
@@ -7366,7 +7366,16 @@ async def _amazon_mark_repeats() -> int:
     docs = await db.amazon_orders.find({"status": {"$ne": "cancelled"}}, {
         "_id": 0, "id": 1, "am_order_number": 1, "created_at": 1, "customer_name": 1, "address": 1,
         "phone": 1, "address_public": 1, "buyer_pincode": 1, "ship_to": 1,
-        "repeat_customer": 1, "repeat_n": 1, "repeat_orders": 1}).to_list(20000)
+        "repeat_customer": 1, "repeat_n": 1, "repeat_orders": 1, "purchase_date": 1}).to_list(20000)
+    # Past orders from before the OMS (amazon_history) count towards repeats too.
+    async for h in db.amazon_history.find({"amazon_status": {"$ne": "Canceled"}}, {
+            "_id": 0, "id": 1, "amazon_order_id": 1, "purchase_date": 1, "customer_name": 1,
+            "address": 1, "phone": 1, "address_public": 1, "buyer_pincode": 1}):
+        h["id"] = "h:" + h["id"]
+        h["created_at"] = h.get("purchase_date") or ""
+        h["am_order_number"] = f"{(h.get('purchase_date') or '')[:10]} {h.get('amazon_order_id')}"
+        h["_history"] = True
+        docs.append(h)
     parent = {d["id"]: d["id"] for d in docs}
 
     def find(x):
@@ -7403,9 +7412,11 @@ async def _amazon_mark_repeats() -> int:
         groups.setdefault(find(d["id"]), []).append(d)
     changed = 0
     for g in groups.values():
-        g.sort(key=lambda d: d.get("created_at") or "")
+        g.sort(key=lambda d: d.get("purchase_date") or d.get("created_at") or "")
         nums = [d.get("am_order_number") for d in g]
         for i, d in enumerate(g):
+            if d.get("_history"):
+                continue
             if len(g) > 1:
                 new = {"repeat_customer": True, "repeat_n": i + 1, "repeat_orders": nums,
                        "repeat_match": sorted(why.get(d["id"], []))}
@@ -7439,7 +7450,21 @@ async def upload_amazon_pdf(file: UploadFile = File(...), user=Depends(get_curre
     for oid, p in parsed.items():
         o = await db.amazon_orders.find_one({"amazon_order_id": oid}, {"_id": 0})
         if not o:
-            res["not_synced"].append(oid)
+            h = await db.amazon_history.find_one({"amazon_order_id": oid}, {"_id": 0, "id": 1, "address_public": 1})
+            if not h:
+                res["not_synced"].append(oid)
+                continue
+            hpin = (re.findall(r"\b(\d{6})\b", h.get("address_public") or "") or [""])[-1]
+            if hpin and p["pincode"] and hpin != p["pincode"]:
+                res["pin_mismatch"].append(f"{oid}: PDF {p['pincode']} vs Amazon {hpin}")
+                continue
+            hu = {"customer_name": _pii_enc(p["name"]), "address": _pii_enc(p["address"]),
+                  "buyer_pincode": p["pincode"] or hpin, "pdf_enriched": True, "pdf_enriched_at": now}
+            if p["phone"]:
+                hu["phone"] = _pii_enc(p["phone"])
+            await db.amazon_history.update_one({"id": h["id"]}, {"$set": hu})
+            res.setdefault("history", []).append(oid)
+            res["updated"].append(oid)
             continue
         public = o.get("address_public") or _pii_dec(o.get("address") or "")
         api_pin = (re.findall(r"\b(\d{6})\b", public or "") or [""])[-1]
@@ -14927,6 +14952,97 @@ async def _spapi_sync(lookback_hours: Optional[int] = None) -> dict:
             "last_run": now.isoformat(), "last_result": {k: (v if isinstance(v, int) else len(v)) for k, v in res.items()},
             "last_error": ""}}, upsert=True)
         return res
+
+
+# ── Amazon order history (before the OMS) ────────────────────────────────────
+# Orders older than the first synced OMS order are pulled from the seller API
+# into amazon_history - never into amazon_orders, so they never reach packing,
+# dispatch or any queue. Bulk-invoice PDFs then add the buyer's name/street,
+# and repeat-customer marking counts them.
+_amz_backfill_state = {"running": False}
+
+
+async def _spapi_backfill(days: int = 365) -> dict:
+    st = _amz_backfill_state
+    first = await db.amazon_orders.find_one({}, {"_id": 0, "purchase_date": 1, "created_at": 1}, sort=[("created_at", 1)])
+    before = datetime.fromisoformat(((first or {}).get("purchase_date") or (first or {}).get("created_at")
+                                     or datetime.now(timezone.utc).isoformat()).replace("Z", "+00:00"))
+    after = datetime.now(timezone.utc) - timedelta(days=days)
+    st.update({"running": True, "started_at": datetime.now(timezone.utc).isoformat(), "seen": 0, "added": 0,
+               "skipped": 0, "error": "", "range": [after.date().isoformat(), before.date().isoformat()]})
+    try:
+        params = {"MarketplaceIds": SPAPI["marketplace"], "MaxResultsPerPage": 100,
+                  "CreatedAfter": after.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "CreatedBefore": (before - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        while True:
+            payload = await _spapi_get("/orders/v0/orders", params)
+            for o in payload.get("Orders") or []:
+                st["seen"] += 1
+                aid = o.get("AmazonOrderId")
+                if not aid or o.get("FulfillmentChannel") == "AFN" \
+                        or await db.amazon_orders.find_one({"amazon_order_id": aid}, {"_id": 1}) \
+                        or await db.amazon_history.find_one({"amazon_order_id": aid}, {"_id": 1}):
+                    st["skipped"] += 1
+                    continue
+                items = []
+                try:
+                    ip = await _spapi_get(f"/orders/v0/orders/{aid}/orderItems", {})
+                    for it in ip.get("OrderItems") or []:
+                        q = int(it.get("QuantityOrdered") or 0)
+                        line = float((it.get("ItemPrice") or {}).get("Amount") or 0) + float((it.get("ItemTax") or {}).get("Amount") or 0)
+                        items.append({"product_name": (it.get("Title") or "").strip(), "quantity": q,
+                                      "amount": round(line, 2), "sku": it.get("SellerSKU") or "", "asin": it.get("ASIN") or ""})
+                except Exception as e:
+                    logging.warning(f"backfill items {aid}: {e}")
+                sa = o.get("ShippingAddress") or {}
+                place = ", ".join(x for x in [sa.get("City"), sa.get("StateOrRegion")] if x)
+                if sa.get("PostalCode"):
+                    place = f"{place} - {sa['PostalCode']}" if place else sa["PostalCode"]
+                await db.amazon_history.insert_one({
+                    "id": str(uuid.uuid4()), "amazon_order_id": aid, "purchase_date": o.get("PurchaseDate") or "",
+                    "amazon_status": o.get("OrderStatus"), "ship_type": "easy_ship" if o.get("EasyShipShipmentStatus") else "self_ship",
+                    "is_cod": (o.get("PaymentMethod") or "").upper() == "COD",
+                    "grand_total": float((o.get("OrderTotal") or {}).get("Amount") or sum(i["amount"] for i in items)),
+                    "items": items, "address_public": place, "buyer_pincode": sa.get("PostalCode") or "",
+                    "city": sa.get("City") or "", "state": sa.get("StateOrRegion") or "",
+                    "imported_at": datetime.now(timezone.utc).isoformat()})
+                st["added"] += 1
+                await asyncio.sleep(2)                       # orderItems rate limit
+            nxt = payload.get("NextToken")
+            if not nxt:
+                break
+            params = {"MarketplaceIds": SPAPI["marketplace"], "NextToken": nxt}
+            await asyncio.sleep(60)                          # getOrders allows ~1 call/minute
+        await _amazon_mark_repeats()
+    except Exception as e:
+        st["error"] = str(e)[:300]
+        logging.error(f"amazon backfill: {e}")
+    finally:
+        st["running"] = False
+        st["finished_at"] = datetime.now(timezone.utc).isoformat()
+        await db.settings.update_one({"_id": "amazon_backfill"}, {"$set": {k: v for k, v in st.items()}}, upsert=True)
+    return st
+
+
+@api_router.post("/amazon/history/backfill")
+async def amazon_history_backfill(days: int = 365, user=Depends(get_current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Admin only")
+    if _amz_backfill_state.get("running"):
+        return {"started": False, "state": _amz_backfill_state}
+    asyncio.create_task(_spapi_backfill(min(max(days, 7), 730)))
+    return {"started": True}
+
+
+@api_router.get("/amazon/history/status")
+async def amazon_history_status(user=Depends(get_current_user)):
+    if user["role"] not in ("admin", "media"):
+        raise HTTPException(status_code=403, detail="Not authorized")
+    saved = await db.settings.find_one({"_id": "amazon_backfill"}, {"_id": 0}) or {}
+    total = await db.amazon_history.count_documents({})
+    named = await db.amazon_history.count_documents({"pdf_enriched": True})
+    return {"live": _amz_backfill_state if _amz_backfill_state.get("running") else saved,
+            "history_orders": total, "with_buyer": named}
 
 
 PII_RETENTION_DAYS = 30
