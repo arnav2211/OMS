@@ -7517,6 +7517,10 @@ async def _amazon_enrich(parsed: dict, user: dict) -> dict:
             h = await db.amazon_history.find_one({"amazon_order_id": oid}, {"_id": 0, "id": 1, "address_public": 1})
             if not h:
                 res["not_synced"].append(oid)
+                # Order not pulled from the API yet: hold the buyer, applied on import.
+                await db.amazon_buyer_pending.update_one({"amazon_order_id": oid}, {"$set": {
+                    "amazon_order_id": oid, "name": _pii_enc(p["name"]), "address": _pii_enc(p["address"]),
+                    "phone": _pii_enc(p["phone"]) if p["phone"] else "", "pincode": p["pincode"], "at": now}}, upsert=True)
                 continue
             hpin = (re.findall(r"\b(\d{6})\b", h.get("address_public") or "") or [""])[-1]
             if hpin and p["pincode"] and hpin != p["pincode"]:
@@ -15070,6 +15074,14 @@ async def _spapi_backfill(days: int = 365) -> dict:
                     "items": items, "address_public": place, "buyer_pincode": sa.get("PostalCode") or "",
                     "city": sa.get("City") or "", "state": sa.get("StateOrRegion") or "",
                     "imported_at": datetime.now(timezone.utc).isoformat()})
+                pend = await db.amazon_buyer_pending.find_one({"amazon_order_id": aid}, {"_id": 0})
+                if pend and (not pend.get("pincode") or not sa.get("PostalCode") or pend["pincode"] == sa.get("PostalCode")):
+                    hu = {"customer_name": pend["name"], "address": pend["address"], "buyer_pincode": pend.get("pincode") or sa.get("PostalCode") or "",
+                          "pdf_enriched": True, "pdf_enriched_at": pend.get("at")}
+                    if pend.get("phone"):
+                        hu["phone"] = pend["phone"]
+                    await db.amazon_history.update_one({"amazon_order_id": aid}, {"$set": hu})
+                    await db.amazon_buyer_pending.delete_one({"amazon_order_id": aid})
                 st["added"] += 1
                 await asyncio.sleep(2)                       # orderItems rate limit
             nxt = payload.get("NextToken")
