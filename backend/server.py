@@ -7359,6 +7359,66 @@ def parse_amazon_buyer_pdf(raw: bytes) -> dict:
     return found
 
 
+# ── Seller Central bulk-invoice zips, fetched by the VPS itself ──────────────
+# A small script in a signed-in Seller Central tab hands over Amazon's own
+# short-lived (5 min) S3 download link for each bulk-invoice zip. Only links to
+# Amazon's report bucket are accepted; the zip is read in memory and dropped.
+_AMZ_ZIP_HOST = "tortuga-prod-eu.s3-eu-west-1.amazonaws.com"
+_amz_zip_last = {"t": 0.0}
+
+
+async def _amazon_zip_ingest(url: str, doc_key: str):
+    import zipfile, io as _io
+    st = {"doc": doc_key, "at": datetime.now(timezone.utc).isoformat()}
+    try:
+        async with httpx.AsyncClient(timeout=120, follow_redirects=False) as c:
+            r = await c.get(url)
+        if r.status_code != 200:
+            raise RuntimeError(f"download HTTP {r.status_code}")
+        if len(r.content) > 150 * 1024 * 1024:
+            raise RuntimeError("zip too large")
+        parsed, pdfs = {}, 0
+        with zipfile.ZipFile(_io.BytesIO(r.content)) as z:
+            for n in z.namelist():
+                if not n.lower().endswith(".pdf"):
+                    continue
+                pdfs += 1
+                try:
+                    for k, v in parse_amazon_buyer_pdf(z.read(n)).items():
+                        parsed.setdefault(k, v)
+                except Exception as e:
+                    logging.warning(f"zip ingest {n}: {e}")
+        res = await _amazon_enrich(parsed, {"name": "Seller Central import", "username": "sc-import", "role": "admin"}) if parsed else {}
+        st.update({"ok": True, "pdfs": pdfs, "found": len(parsed), "updated": len(res.get("updated", [])),
+                   "not_found": len(res.get("not_synced", [])), "pin_mismatch": res.get("pin_mismatch", [])})
+    except Exception as e:
+        logging.warning(f"zip ingest {doc_key}: {e}")
+        await db.amazon_zip_imports.delete_one({"doc": doc_key})      # a fresh link can retry it
+        return
+    await db.amazon_zip_imports.update_one({"doc": doc_key}, {"$set": st}, upsert=True)
+
+
+@api_router.post("/amazon/invoice-zip")
+async def amazon_invoice_zip(request: Request):
+    """Body: Amazon's presigned zip URL (text/plain, so the Seller Central tab can
+    send it without CORS). No login: only Amazon report-bucket links are taken."""
+    import time as _time
+    url = (await request.body()).decode("utf-8", "ignore").strip()[:4000]
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    if u.scheme != "https" or u.hostname != _AMZ_ZIP_HOST or "X-Amz-Signature=" not in url:
+        raise HTTPException(status_code=400, detail="Not an Amazon report link")
+    if _time.time() - _amz_zip_last["t"] < 2:
+        raise HTTPException(status_code=429, detail="Slow down")
+    _amz_zip_last["t"] = _time.time()
+    doc_key = u.path.strip("/")[:200]
+    if await db.amazon_zip_imports.find_one({"doc": doc_key}):
+        return {"queued": False, "already": True}
+    await db.amazon_zip_imports.insert_one({"doc": doc_key, "at": datetime.now(timezone.utc).isoformat(), "ok": None})
+    asyncio.create_task(_amazon_zip_ingest(url, doc_key))
+    return {"queued": True}
+
+
 async def _amazon_mark_repeats() -> int:
     """Group Amazon orders by buyer - same phone, same name + PIN, or same
     street + PIN - and mark every order in a group of 2+ as a repeat customer
@@ -7445,6 +7505,10 @@ async def upload_amazon_pdf(file: UploadFile = File(...), user=Depends(get_curre
         raise HTTPException(status_code=400, detail=f"Could not read the PDF: {e}")
     if not parsed:
         raise HTTPException(status_code=400, detail="No Amazon orders with a buyer address found in this PDF. Upload the packing slip or the Amazon tax invoice PDF.")
+    return await _amazon_enrich(parsed, user)
+
+
+async def _amazon_enrich(parsed: dict, user: dict) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     res = {"found": len(parsed), "updated": [], "not_synced": [], "pin_mismatch": []}
     for oid, p in parsed.items():
