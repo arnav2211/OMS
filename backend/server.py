@@ -17339,52 +17339,31 @@ async def location_staypoints(
 # STOCK_LINK_ENABLED=0 (or missing creds) turns the whole thing off cleanly:
 # endpoints answer 503 and the UI hides the button. Nothing else changes.
 STOCK_API_URL = os.environ.get("STOCK_API_URL", "").rstrip("/")
-STOCK_API_USER = os.environ.get("STOCK_API_USER", "")
-STOCK_API_PASSWORD = os.environ.get("STOCK_API_PASSWORD", "")
+STOCK_INTERNAL_KEY = os.environ.get("STOCK_INTERNAL_KEY", "")   # shared secret; both apps' .env
 STOCK_LINK_ENABLED = os.environ.get("STOCK_LINK_ENABLED", "1").strip().lower() not in ("0", "false", "off", "no", "")
 STOCK_UNITS = ("g", "kg", "mL", "L")
-_stock_tok = {"token": "", "at": 0.0}
-_stock_lock = asyncio.Lock()
 
 
 def _stock_configured() -> bool:
-    return bool(STOCK_API_URL and STOCK_API_USER and STOCK_API_PASSWORD)
+    return bool(STOCK_API_URL and STOCK_INTERNAL_KEY)
 
 
 def _stock_on() -> bool:
     return STOCK_LINK_ENABLED and _stock_configured()
 
 
-async def _stock_login() -> str:
-    async with _stock_lock:
-        async with httpx.AsyncClient(timeout=20) as c:
-            r = await c.post(f"{STOCK_API_URL}/auth/login",
-                             json={"username": STOCK_API_USER, "password": STOCK_API_PASSWORD})
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail="Could not sign in to the stock app.")
-        tok = (r.json() or {}).get("token") or ""
-        if not tok:
-            raise HTTPException(status_code=502, detail="Stock app gave no token.")
-        _stock_tok.update(token=tok, at=datetime.now(timezone.utc).timestamp())
-        return tok
-
-
-async def _stock_call(method: str, path: str, *, json_body=None, params=None, _retry=True):
-    """Call the stock API with the shared oms-link token; re-login once on 401.
+async def _stock_call(method: str, path: str, *, json_body=None, params=None):
+    """Call the stock app over localhost with the shared internal key — no login,
+    no user account. The stock app still runs its own take/undo rules.
     Raises 503 when the link is off and 502 when the stock app is unreachable."""
     if not _stock_on():
         raise HTTPException(status_code=503, detail="Stock link is turned off.")
-    tok = _stock_tok["token"] or await _stock_login()
     try:
         async with httpx.AsyncClient(timeout=25) as c:
             r = await c.request(method, f"{STOCK_API_URL}{path}",
-                                headers={"Authorization": f"Bearer {tok}"}, json=json_body, params=params)
+                                headers={"X-OMS-Key": STOCK_INTERNAL_KEY}, json=json_body, params=params)
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="The stock app could not be reached. Try again in a moment.")
-    if r.status_code == 401 and _retry:
-        _stock_tok["token"] = ""
-        await _stock_login()
-        return await _stock_call(method, path, json_body=json_body, params=params, _retry=False)
     return r
 
 

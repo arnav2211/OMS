@@ -2236,13 +2236,15 @@ function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChan
   };
   useEffect(() => () => stopCam(), []); // cleanup on unmount
 
-  // external takes (from the stock app itself) for this line
-  const lines = Array.isArray(takes) ? takes : (takes?.lines || []);
+  // external takes (recorded in the stock app itself) for this line.
+  // /oms/orders returns an array of orders, each with lines[].index + .taken[].
+  const orders = Array.isArray(takes) ? takes : (takes?.rows || takes?.orders || []);
   const extTakes = [];
-  lines.forEach(ln => {
-    const match = ln.line_index === lineIndex || (productName && ln.product_name === productName);
-    if (match) (ln.taken || []).forEach(t => extTakes.push(t));
-  });
+  orders.forEach(o => (o.lines || []).forEach(ln => {
+    if (ln.index === lineIndex || (productName && ln.product_name === productName)) {
+      (ln.taken || []).forEach(t => extTakes.push(t));
+    }
+  }));
 
   return (
     <div className="mt-2 rounded-md border border-cyan-200 bg-cyan-50/40 dark:bg-cyan-950/10 p-2 space-y-2" data-testid={`stock-cans-${lineIndex}`}>
