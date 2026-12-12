@@ -90,6 +90,9 @@ export default function OrderDetail() {
   useEffect(() => {
     if (user?.role === "packaging") {
       api.get("/settings").then(r => setFormulationVisible(r.data?.show_formulation || false)).catch(() => {});
+    }
+    // Stock-can link status is needed by admin AND packaging (both manage cans).
+    if (user?.role === "admin" || user?.role === "packaging") {
       api.get("/stock/health").then(r => setStockLink(r.data)).catch(() => setStockLink(null));
     }
   }, [user?.role]);
