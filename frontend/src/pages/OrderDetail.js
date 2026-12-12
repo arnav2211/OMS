@@ -64,6 +64,8 @@ export default function OrderDetail() {
   const [showHistoryPanel, setShowHistoryPanel] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [formulationVisible, setFormulationVisible] = useState(true);
+  const [stockLink, setStockLink] = useState(null);   // {enabled, can_manage, can_undo, units}
+  const [stockTakes, setStockTakes] = useState(null); // takes recorded in the stock app itself
   const [packagingStaff, setPackagingStaff] = useState([]);
   const [dispatchData, setDispatchData] = useState({ courier_name: "", transporter_name: "", lr_no: "", dispatch_type: "", porter_link: "" });
   // Delhivery B2B: LR booked on the portal, linked from the order page
@@ -88,6 +90,7 @@ export default function OrderDetail() {
   useEffect(() => {
     if (user?.role === "packaging") {
       api.get("/settings").then(r => setFormulationVisible(r.data?.show_formulation || false)).catch(() => {});
+      api.get("/stock/health").then(r => setStockLink(r.data)).catch(() => setStockLink(null));
     }
   }, [user?.role]);
 
@@ -177,6 +180,7 @@ export default function OrderDetail() {
     setFormulationSnapshot(JSON.stringify({ items, samples }));
     setShowHistoryPanel(false);
     setShowFormulation(true);
+    if (stockLink?.enabled) api.get(`/orders/${id}/stock-takes`).then(r => setStockTakes(r.data)).catch(() => setStockTakes(null));
   };
 
   // Toggle the side-by-side history panel inside the formulation editor.
@@ -1365,6 +1369,17 @@ export default function OrderDetail() {
                   updated[i] = { ...updated[i], formulation: e.target.value };
                   setFormulationItems(updated);
                 }} placeholder="Enter formulation..." className="min-h-[80px]" data-testid={`formulation-input-${i}`} />
+                {stockLink?.enabled && (
+                  <StockCans
+                    orderId={id}
+                    lineIndex={i}
+                    productName={item.product_name}
+                    rows={order?.items?.[i]?.formulation_cans || []}
+                    stock={stockLink}
+                    takes={stockTakes}
+                    onChanged={loadOrder}
+                  />
+                )}
               </div>
             ))}
             {formulationFreeSamples.length > 0 && (
@@ -2131,6 +2146,219 @@ function PackagingForm({ order, staffList, onSave, onCancel, saving, onDirtyChan
           {saving ? "Saving..." : "Save Packaging"}
         </Button>
       </DialogFooter>
+    </div>
+  );
+}
+
+// ── Stock cans on a formulation line (additive; behind the stock-link flag) ──
+function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChanged }) {
+  const [picking, setPicking] = useState(false);
+  const [code, setCode] = useState("");
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState([]);
+  const [picked, setPicked] = useState(null);
+  const [plQty, setPlQty] = useState("");
+  const [plUnit, setPlUnit] = useState("kg");
+  const [busy, setBusy] = useState(false);
+  const [takeFor, setTakeFor] = useState(null);   // row_id being subtracted
+  const [tQty, setTQty] = useState(""); const [tUnit, setTUnit] = useState("kg");
+  const [cam, setCam] = useState(false);
+  const videoRef = useRef(null); const streamRef = useRef(null);
+  const units = stock?.units || ["g", "kg", "mL", "L"];
+  const canManage = !!stock?.can_manage;
+
+  const time = (iso) => { try { return new Date(iso).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }); } catch { return ""; } };
+
+  const findByCode = async () => {
+    if (!code.trim()) return;
+    setBusy(true);
+    try { const r = await api.get(`/stock/scan/${encodeURIComponent(code.trim())}`); 
+      if (!r.data.available) { toast.error("That can is not in stock."); }
+      setPicked(r.data); setPlUnit(r.data.base_unit || "kg"); setResults([]);
+    } catch (e) { toast.error(e.response?.data?.detail || "Can not found"); }
+    finally { setBusy(false); }
+  };
+  const runSearch = async (q) => {
+    setQuery(q);
+    if (q.trim().length < 2) { setResults([]); return; }
+    try { const r = await api.get(`/stock/search?q=${encodeURIComponent(q.trim())}`); setResults(r.data || []); } catch { setResults([]); }
+  };
+  const addCan = async () => {
+    if (!picked) return;
+    setBusy(true);
+    try {
+      await api.post(`/orders/${orderId}/formulation/cans`, { line_index: lineIndex, tag: picked.tag, planned_qty: Number(plQty) || 0, planned_unit: plUnit });
+      toast.success("Can added"); setPicking(false); setPicked(null); setCode(""); setQuery(""); setResults([]); setPlQty("");
+      stopCam(); onChanged && onChanged();
+    } catch (e) { toast.error(e.response?.data?.detail || "Could not add can"); }
+    finally { setBusy(false); }
+  };
+  const removeRow = async (row) => {
+    if (!window.confirm("Remove this can from the formulation?")) return;
+    try { await api.delete(`/orders/${orderId}/formulation/cans/${row.row_id}`); toast.success("Removed"); onChanged && onChanged(); }
+    catch (e) { toast.error(e.response?.data?.detail || "Could not remove"); }
+  };
+  const doTake = async (row) => {
+    setBusy(true);
+    try {
+      await api.post(`/orders/${orderId}/formulation/cans/${row.row_id}/take`, { qty: Number(tQty) || 0, unit: tUnit });
+      toast.success("Subtracted from stock"); setTakeFor(null); onChanged && onChanged();
+    } catch (e) { toast.error(e.response?.data?.detail || "Subtraction failed"); }
+    finally { setBusy(false); }
+  };
+  const undo = async (row) => {
+    if (!window.confirm("Undo this subtraction? The oil goes back into the can.")) return;
+    try { await api.post(`/orders/${orderId}/formulation/cans/${row.row_id}/undo`); toast.success("Undone"); onChanged && onChanged(); }
+    catch (e) { toast.error(e.response?.data?.detail || "Undo failed"); }
+  };
+
+  // optional camera scan via BarcodeDetector (graceful if unsupported)
+  const camSupported = typeof window !== "undefined" && "BarcodeDetector" in window && navigator.mediaDevices?.getUserMedia;
+  const stopCam = () => {
+    setCam(false);
+    if (streamRef.current) { streamRef.current.getTracks().forEach(t => t.stop()); streamRef.current = null; }
+  };
+  const startCam = async () => {
+    if (!camSupported) return;
+    setCam(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+      streamRef.current = stream;
+      if (videoRef.current) { videoRef.current.srcObject = stream; await videoRef.current.play(); }
+      const det = new window.BarcodeDetector({ formats: ["qr_code"] });
+      const tick = async () => {
+        if (!streamRef.current || !videoRef.current) return;
+        try { const codes = await det.detect(videoRef.current); if (codes && codes[0]) { setCode(codes[0].rawValue || ""); stopCam(); setTimeout(findByCode, 50); return; } } catch {}
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    } catch { toast.error("Camera unavailable"); stopCam(); }
+  };
+  useEffect(() => () => stopCam(), []); // cleanup on unmount
+
+  // external takes (from the stock app itself) for this line
+  const lines = Array.isArray(takes) ? takes : (takes?.lines || []);
+  const extTakes = [];
+  lines.forEach(ln => {
+    const match = ln.line_index === lineIndex || (productName && ln.product_name === productName);
+    if (match) (ln.taken || []).forEach(t => extTakes.push(t));
+  });
+
+  return (
+    <div className="mt-2 rounded-md border border-cyan-200 bg-cyan-50/40 dark:bg-cyan-950/10 p-2 space-y-2" data-testid={`stock-cans-${lineIndex}`}>
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-semibold text-cyan-800 dark:text-cyan-300">Stock cans</span>
+        {canManage ? (
+          <Button type="button" variant="outline" size="sm" className="h-7 text-xs" onClick={() => setPicking(v => !v)} data-testid={`add-can-${lineIndex}`}>
+            {picking ? "Close" : "+ Add can from stock"}
+          </Button>
+        ) : <span className="text-[11px] text-muted-foreground">View only</span>}
+      </div>
+
+      {/* existing rows */}
+      {rows.length === 0 && !picking && <div className="text-[11px] text-muted-foreground">No cans linked. Text formulation above still applies.</div>}
+      {rows.map(row => {
+        const taken = !!row.group_id;
+        return (
+          <div key={row.row_id} className="rounded-md border bg-white dark:bg-slate-900 p-2 text-xs space-y-1" data-testid={`can-row-${row.row_id}`}>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-semibold">{row.item_name}</span>
+              {row.supplier_code && <Badge variant="outline" className="text-[10px]">{row.supplier_code}</Badge>}
+              <span className="font-mono text-[11px] text-muted-foreground">{row.tag}</span>
+              {taken ? <Badge className="bg-emerald-600 text-[10px]">Subtracted ✓</Badge> : null}
+            </div>
+            {row.location && <div className="text-[11px] text-muted-foreground">📍 {row.location}</div>}
+            <div className="text-[11px] text-muted-foreground">
+              Books: {row.books_qty != null ? `${row.books_qty} ${row.base_unit || ""}` : "—"}
+              {!taken && row.planned_qty ? ` · planned ${row.planned_qty} ${row.planned_unit || ""}` : ""}
+            </div>
+            {taken ? (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-emerald-700 dark:text-emerald-400">Used {row.taken_qty} {row.taken_unit} · {row.taken_by} · {time(row.taken_at)}</span>
+                {stock?.can_undo
+                  ? <Button type="button" variant="ghost" size="sm" className="h-6 text-[11px] text-amber-600" onClick={() => undo(row)}>Undo</Button>
+                  : <span className="text-[10px] text-muted-foreground">Undo: admin only</span>}
+              </div>
+            ) : canManage ? (
+              takeFor === row.row_id ? (
+                <div className="flex items-end gap-1.5 flex-wrap">
+                  <div><div className="text-[10px] text-muted-foreground">Actual used</div>
+                    <Input value={tQty} onChange={e => setTQty(e.target.value)} inputMode="decimal" className="h-7 w-20 text-xs" /></div>
+                  <Select value={tUnit} onValueChange={setTUnit}>
+                    <SelectTrigger className="h-7 w-16 text-xs"><SelectValue /></SelectTrigger>
+                    <SelectContent>{units.map(u => <SelectItem key={u} value={u} className="text-xs">{u}</SelectItem>)}</SelectContent>
+                  </Select>
+                  <Button type="button" size="sm" className="h-7 text-xs" disabled={busy || !(Number(tQty) > 0)} onClick={() => doTake(row)}>Confirm</Button>
+                  <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setTakeFor(null)}>Cancel</Button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <Button type="button" size="sm" className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700" onClick={() => { setTakeFor(row.row_id); setTQty(String(row.planned_qty || "")); setTUnit(row.planned_unit || "kg"); }} data-testid={`use-can-${row.row_id}`}>Used – subtract from stock</Button>
+                  <Button type="button" variant="ghost" size="sm" className="h-7 text-[11px] text-muted-foreground" onClick={() => removeRow(row)}>Remove</Button>
+                </div>
+              )
+            ) : <span className="text-[10px] text-muted-foreground">Not yet used</span>}
+          </div>
+        );
+      })}
+
+      {/* external takes from the stock app */}
+      {extTakes.length > 0 && (
+        <div className="rounded-md border border-amber-200 bg-amber-50/60 dark:bg-amber-950/10 p-1.5 text-[11px]">
+          <span className="font-semibold text-amber-700">Also taken in stock app:</span>
+          {extTakes.map((t, k) => <div key={k} className="text-muted-foreground">{t.item_name || ""} {t.qty}{t.unit} · {t.user_name || ""} · {time(t.timestamp)}</div>)}
+        </div>
+      )}
+
+      {/* picker */}
+      {picking && canManage && (
+        <div className="rounded-md border bg-white dark:bg-slate-900 p-2 space-y-2">
+          {!picked ? (
+            <>
+              <div className="flex items-end gap-1.5">
+                <div className="flex-1"><div className="text-[10px] text-muted-foreground">Scan or type the can code</div>
+                  <Input value={code} onChange={e => setCode(e.target.value)} placeholder="e.g. 5Z8D59" className="h-8 text-xs" onKeyDown={e => { if (e.key === "Enter") findByCode(); }} /></div>
+                <Button type="button" size="sm" className="h-8 text-xs" disabled={busy || !code.trim()} onClick={findByCode}>Find</Button>
+                {camSupported && <Button type="button" variant="outline" size="sm" className="h-8 text-xs" onClick={cam ? stopCam : startCam}>{cam ? "Stop" : "Camera"}</Button>}
+              </div>
+              {cam && <video ref={videoRef} className="w-full max-h-48 rounded-md bg-black" muted playsInline />}
+              <div>
+                <div className="text-[10px] text-muted-foreground">or search by oil</div>
+                <Input value={query} onChange={e => runSearch(e.target.value)} placeholder="Search oil, code…" className="h-8 text-xs" />
+                {results.length > 0 && (
+                  <div className="mt-1 max-h-40 overflow-y-auto space-y-1">
+                    {results.map(c => (
+                      <button type="button" key={c.id} onClick={() => { setPicked(c); setPlUnit(c.base_unit || "kg"); }} className="w-full text-left rounded border p-1.5 hover:bg-cyan-50 dark:hover:bg-cyan-950/20">
+                        <div className="text-xs font-medium">{c.item_name} <span className="font-mono text-[10px] text-muted-foreground">{c.tag}</span></div>
+                        <div className="text-[11px] text-muted-foreground">{c.supplier_code} · {c.current_qty} {c.base_unit} · {c.location}</div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="space-y-2">
+              <div className="text-xs">
+                <span className="font-semibold">{picked.item_name}</span> <Badge variant="outline" className="text-[10px]">{picked.supplier_code}</Badge> <span className="font-mono text-[11px] text-muted-foreground">{picked.tag}</span>
+                <div className="text-[11px] text-muted-foreground">📍 {picked.location}</div>
+                <div className="text-[11px] text-muted-foreground">In books: {picked.current_qty} {picked.base_unit}</div>
+                {!picked.available && <div className="text-[11px] text-red-600">This can is not in stock.</div>}
+              </div>
+              <div className="flex items-end gap-1.5">
+                <div><div className="text-[10px] text-muted-foreground">Planned amount</div>
+                  <Input value={plQty} onChange={e => setPlQty(e.target.value)} inputMode="decimal" className="h-8 w-24 text-xs" /></div>
+                <Select value={plUnit} onValueChange={setPlUnit}>
+                  <SelectTrigger className="h-8 w-16 text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>{units.map(u => <SelectItem key={u} value={u} className="text-xs">{u}</SelectItem>)}</SelectContent>
+                </Select>
+                <Button type="button" size="sm" className="h-8 text-xs" disabled={busy || !picked.available} onClick={addCan}>Add to formulation</Button>
+                <Button type="button" variant="ghost" size="sm" className="h-8 text-xs" onClick={() => setPicked(null)}>Back</Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
