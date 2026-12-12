@@ -2169,6 +2169,9 @@ function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChan
   const videoRef = useRef(null); const streamRef = useRef(null);
   const units = stock?.units || ["g", "kg", "mL", "L"];
   const canManage = !!stock?.can_manage;
+  // Scan results carry `available`; search results don't — derive it from status.
+  const pickedAvail = picked && (picked.available !== undefined
+    ? picked.available : !!(picked.active && picked.status === "in_stock"));
 
   const time = (iso) => { try { return new Date(iso).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }); } catch { return ""; } };
 
@@ -2348,7 +2351,7 @@ function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChan
                 <span className="font-semibold">{picked.item_name}</span> <Badge variant="outline" className="text-[10px]">{picked.supplier_code}</Badge> <span className="font-mono text-[11px] text-muted-foreground">{picked.tag}</span>
                 <div className="text-[11px] text-muted-foreground">📍 {picked.location}</div>
                 <div className="text-[11px] text-muted-foreground">In books: {picked.current_qty} {picked.base_unit}</div>
-                {!picked.available && <div className="text-[11px] text-red-600">This can is not in stock.</div>}
+                {!pickedAvail && <div className="text-[11px] text-red-600">This can is not in stock.</div>}
               </div>
               <div className="flex items-end gap-1.5">
                 <div><div className="text-[10px] text-muted-foreground">Planned amount</div>
@@ -2357,7 +2360,7 @@ function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChan
                   <SelectTrigger className="h-8 w-16 text-xs"><SelectValue /></SelectTrigger>
                   <SelectContent>{units.map(u => <SelectItem key={u} value={u} className="text-xs">{u}</SelectItem>)}</SelectContent>
                 </Select>
-                <Button type="button" size="sm" className="h-8 text-xs" disabled={busy || !picked.available} onClick={addCan}>Add to formulation</Button>
+                <Button type="button" size="sm" className="h-8 text-xs" disabled={busy || !pickedAvail} onClick={addCan}>Add to formulation</Button>
                 <Button type="button" variant="ghost" size="sm" className="h-8 text-xs" onClick={() => setPicked(null)}>Back</Button>
               </div>
             </div>
