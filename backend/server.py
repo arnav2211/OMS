@@ -17467,17 +17467,40 @@ def _stock_catalog(cans):
 async def _stock_learned(catalog):
     """Which stock items each product has used, learned from every past formulation.
     Rebuilt every 6 h (read-only over db.orders)."""
-    if _stock_cache["learned"] is not None and time.time() - _stock_cache["learned_at"] < 6 * 3600:
+    if _stock_cache["learned"] is not None:
+        if time.time() - _stock_cache["learned_at"] > 6 * 3600 and not _stock_cache.get("relearning"):
+            _stock_cache["relearning"] = True       # refresh in the background; serve the old map meanwhile
+            asyncio.create_task(_stock_relearn(catalog))
         return _stock_cache["learned"]
+    return await _stock_relearn(catalog)
+
+
+async def _stock_relearn(catalog):
     lines = []
     async for o in db.orders.find({"items.formulation": {"$nin": [None, ""]}},
                                   {"_id": 0, "items.product_name": 1, "items.formulation": 1}):
         for it in o.get("items") or []:
             if (it.get("formulation") or "").strip():
                 lines.append((it.get("product_name") or "", it["formulation"]))
-    learned = await asyncio.to_thread(stock_match.learn, lines, catalog)
-    _stock_cache.update(learned=learned, learned_at=time.time())
-    return learned
+    try:
+        learned = await asyncio.to_thread(stock_match.learn, lines, catalog)
+        _stock_cache.update(learned=learned, learned_at=time.time())
+    finally:
+        _stock_cache["relearning"] = False
+    return _stock_cache["learned"] or {}
+
+
+@app.on_event("startup")
+async def _stock_learn_warmup():
+    """Learn the formulation -> can map once at boot so the first picker search is instant."""
+    async def _go():
+        try:
+            await asyncio.sleep(20)
+            if _stock_on():
+                await _stock_learned(_stock_catalog(await _stock_cans_cached()))
+        except Exception as e:   # stock app down: learn lazily later
+            logging.warning("stock learn warmup skipped: %s", e)
+    asyncio.create_task(_go())
 
 
 async def _line_related(product: str, text: str, cans, catalog):

@@ -2510,8 +2510,9 @@ function StockCans({ orderId, lineIndex, productName, formulationText, lineQty, 
                       className={`w-full text-left px-2 py-1 text-xs flex items-center gap-2 ${k === hl ? "bg-cyan-100 dark:bg-cyan-900/40" : ""}`}>
                       <span className="font-medium truncate">{c.item_name}</span>
                       <span className="text-[10px] rounded border px-1">{c.supplier_code}</span>
-                      {c.line_match >= 3 && <span className="text-[10px] text-cyan-700">this oil</span>}
-                      {c.line_match > 0 && c.line_match < 3 && <span className="text-[10px] text-violet-600">{c.line_match === 4 ? "in formulation" : "usually"}</span>}
+                      {c.line_match >= 4 ? <span className="text-[10px] text-violet-600">in formulation</span>
+                        : c.line_match >= 3 ? <span className="text-[10px] text-cyan-700">this oil</span>
+                        : c.line_match > 0 ? <span className="text-[10px] text-violet-600">usually</span> : null}
                       <span className="ml-auto text-[10px] text-muted-foreground whitespace-nowrap">{c.current_qty}{c.base_unit} · <span className="font-mono">{c.tag}</span></span>
                     </button>
                   ))}

@@ -295,6 +295,8 @@ def related_items(product_name, learned, catalog_names):
             if words and any(_tok_match(p, words[0]) for p in ptoks):
                 rel[name] = max(rel.get(name, 0), 3)
     for name, cnt in (learned.get(k) or []):
-        if cnt >= 2 or not rel:
-            rel[name] = max(rel.get(name, 0), 2 if cnt >= 3 else 1)
+        if name in rel:
+            rel[name] = 3 + min(cnt, 90) / 100      # same oil AND what we actually use most
+        elif cnt >= 2 or not rel:
+            rel[name] = 2 if cnt >= 3 else 1
     return rel
