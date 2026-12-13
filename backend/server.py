@@ -17,6 +17,7 @@ import math
 import time
 import contextvars
 import collections
+import stock_match   # formulation shorthand -> stock cans (pure functions)
 import aiofiles
 import requests
 import phonenumbers
@@ -17444,23 +17445,143 @@ async def stock_scan(code: str, user=Depends(get_current_user)):
     return out
 
 
-@api_router.get("/stock/search")
-async def stock_search(q: str = "", user=Depends(get_current_user)):
-    await _require_can_manage(user)
+_stock_cache = {"cans": None, "at": 0.0, "learned": None, "learned_at": 0.0}
+
+
+async def _stock_cans_cached():
+    """In-stock cans, cached 30 s so typing in the picker doesn't hammer the stock app."""
+    if _stock_cache["cans"] is not None and time.time() - _stock_cache["at"] < 30:
+        return _stock_cache["cans"]
     r = await _stock_call("GET", "/labels")
     if r.status_code != 200:
         raise HTTPException(status_code=502, detail="Stock app error listing cans.")
-    ql = (q or "").strip().lower()
+    cans = [c for c in (r.json() or []) if c.get("active") and c.get("status") == "in_stock"]
+    _stock_cache.update(cans=cans, at=time.time())
+    return cans
+
+
+def _stock_catalog(cans):
+    return sorted({(c.get("item_name") or "", c.get("supplier_code") or "") for c in cans if c.get("item_name")})
+
+
+async def _stock_learned(catalog):
+    """Which stock items each product has used, learned from every past formulation.
+    Rebuilt every 6 h (read-only over db.orders)."""
+    if _stock_cache["learned"] is not None and time.time() - _stock_cache["learned_at"] < 6 * 3600:
+        return _stock_cache["learned"]
+    lines = []
+    async for o in db.orders.find({"items.formulation": {"$nin": [None, ""]}},
+                                  {"_id": 0, "items.product_name": 1, "items.formulation": 1}):
+        for it in o.get("items") or []:
+            if (it.get("formulation") or "").strip():
+                lines.append((it.get("product_name") or "", it["formulation"]))
+    learned = await asyncio.to_thread(stock_match.learn, lines, catalog)
+    _stock_cache.update(learned=learned, learned_at=time.time())
+    return learned
+
+
+async def _line_related(product: str, text: str, cans, catalog):
+    """{item_name: weight} for one order line: 3 = same oil by name, 2/1 = learned usage,
+    4 = named in the line's own formulation text."""
+    learned = await _stock_learned(catalog)
+    rel = stock_match.related_items(product or "", learned, [n for n, _ in catalog])
+    if (text or "").strip():
+        for c in stock_match.parse_formulation(text, catalog, related=rel):
+            if c["item_name"]:
+                rel[c["item_name"]] = 4
+    return rel
+
+
+def _can_sort_key(c):
+    return (c.get("date") or "", -(c.get("current_qty") or 0))   # oldest can first
+
+
+@api_router.get("/stock/search")
+async def stock_search(q: str = "", product: str = "", text: str = "", user=Depends(get_current_user)):
+    """Cans for the picker. With a line's product (and its formulation text) the cans of
+    that line's oil come first — e.g. "able" on a Citronella line shows Citronella/ABLE
+    before every other ABLE can. Empty q = just this line's usual cans."""
+    await _require_can_manage(user)
+    cans = await _stock_cans_cached()
+    catalog = _stock_catalog(cans)
+    rel = await _line_related(product, text, cans, catalog) if (product or text) else {}
+    raw = (q or "").strip()
+    kind, tag = _tag_from(raw) if raw else ("can", "")
+    qtoks = stock_match._words(raw)
     out = []
-    for c in (r.json() or []):
-        if not (c.get("active") and c.get("status") == "in_stock"):
-            continue
-        if ql and ql not in (c.get("item_name") or "").lower() and ql not in (c.get("tag") or "").lower() \
-                and ql not in (c.get("supplier_code") or "").lower():
-            continue
-        out.append(_clean_can(c))
-    out.sort(key=lambda c: ((c.get("item_name") or "").lower(), -(c.get("current_qty") or 0)))
-    return out[:120]
+    for c in cans:
+        name = c.get("item_name") or ""
+        sup = (c.get("supplier_code") or "").lower()
+        ctag = (c.get("tag") or "").upper()
+        if raw:
+            if tag and ctag == tag:
+                score = 1000
+            else:
+                words = stock_match.item_tokens(name)
+                score, ok = 0, True
+                for t in qtoks:
+                    if any(stock_match._tok_match(t, w) or w.startswith(t) for w in words):
+                        score += 10
+                    elif sup and sup.startswith(t):
+                        score += 6
+                    elif len(t) >= 2 and ctag.lower().startswith(t):
+                        score += 4
+                    elif t in name.lower():
+                        score += 2
+                    else:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+        else:
+            if not rel.get(name):
+                continue
+            score = 0
+        row = _clean_can(c)
+        row["line_match"] = rel.get(name, 0)
+        row["_s"] = score
+        out.append(row)
+    out.sort(key=lambda c: (-(c["_s"] >= 1000), -c["line_match"], -c["_s"],
+                            (c.get("item_name") or "").lower(), _can_sort_key(c)))
+    for c in out:
+        c.pop("_s", None)
+    return out[:60]
+
+
+class StockSuggestReq(BaseModel):
+    product_name: str = ""
+    formulation: str = ""
+    qty: Optional[float] = None
+    unit: Optional[str] = None
+
+
+@api_router.post("/stock/suggest")
+async def stock_suggest(req: StockSuggestReq, user=Depends(get_current_user)):
+    """Read the line's formulation text the way the team writes it ("cit 2 20+ 2.5 citrus tp")
+    and return the can for each ingredient with its amount, plus the cans this product
+    usually uses (learned from past orders). Suggestions only — nothing is added or taken."""
+    await _require_can_manage(user)
+    cans = await _stock_cans_cached()
+    catalog = _stock_catalog(cans)
+    learned = await _stock_learned(catalog)
+    rel = stock_match.related_items(req.product_name or "", learned, [n for n, _ in catalog])
+    by_item = collections.defaultdict(list)
+    for c in cans:
+        by_item[(c.get("item_name"), c.get("supplier_code") or "")].append(c)
+    comps = []
+    for p in stock_match.parse_formulation(req.formulation or "", catalog, req.qty, req.unit, related=rel):
+        options = []
+        if p["item_name"]:
+            same = sorted(by_item.get((p["item_name"], p["supplier_code"] or ""), []), key=_can_sort_key)
+            other = sorted([c for (n, s), lst in by_item.items() if n == p["item_name"] and s != (p["supplier_code"] or "")
+                            for c in lst], key=_can_sort_key)
+            options = [_clean_can(c) for c in same + other]
+        comps.append({"text": p["text"], "label": p["label"], "item_name": p["item_name"],
+                      "qty": p["qty"], "unit": p["unit"], "filled": bool(p.get("filled")), "cans": options})
+    key = stock_match.product_key(req.product_name or "")
+    usual = [{"item_name": n, "count": k} for n, k in (learned.get(key) or [])
+             if any(cn == n for cn, _ in catalog)][:6]
+    return {"components": comps, "usual": usual, "product_key": key}
 
 
 @api_router.post("/orders/{order_id}/formulation/cans")

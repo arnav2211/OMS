@@ -1377,6 +1377,9 @@ export default function OrderDetail() {
                     orderId={id}
                     lineIndex={i}
                     productName={item.product_name}
+                    formulationText={item.formulation}
+                    lineQty={item.qty}
+                    lineUnit={item.unit}
                     rows={order?.items?.[i]?.formulation_cans || []}
                     stock={stockLink}
                     takes={stockTakes}
@@ -2154,51 +2157,159 @@ function PackagingForm({ order, staffList, onSave, onCancel, saving, onDirtyChan
 }
 
 // ── Stock cans on a formulation line (additive; behind the stock-link flag) ──
-function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChanged }) {
-  const [picking, setPicking] = useState(false);
-  const [code, setCode] = useState("");
+// Fast entry: type oil / supplier / can code → Enter picks → type amount → Enter adds →
+// ready for the next can; Enter on an empty box jumps to the next item. Cans of the
+// line's own oil are ranked first, and the line's formulation text ("cit 2 20+ 2.5
+// citrus tp") is read into ready-made can rows that can be added in one go.
+const STOCK_UNIT_WORDS = { ml: "mL", l: "L", lt: "L", ltr: "L", lit: "L", litre: "L", liter: "L", kg: "kg", kgs: "kg", g: "g", gm: "g", gms: "g" };
+function stockLineBase(qty, unit) {
+  const u = String(unit || "").trim().toLowerCase();
+  const q = Number(qty) || 0;
+  if (u === "ml") return { lq: q / 1000 || null, mass: false };
+  if (u === "l") return { lq: q || null, mass: false };
+  if (u === "kg" || u === "kgs") return { lq: q || null, mass: true };
+  if (u === "g" || u === "gm") return { lq: q / 1000 || null, mass: true };
+  return { lq: null, mass: false };
+}
+function stockGuessUnit(n, line) {
+  const big = line.mass ? "kg" : "L", small = line.mass ? "g" : "mL";
+  if (line.lq) return n <= line.lq * 1.05 ? big : small;
+  return n < 1 ? big : small;
+}
+// "500ml" / "1.5 L" / "2" → { n, unit|null }
+function stockParseQty(s) {
+  const m = String(s || "").trim().toLowerCase().match(/^(\d*\.?\d+)\s*([a-z]*)$/);
+  if (!m) return { n: NaN, unit: null };
+  return { n: Number(m[1]), unit: STOCK_UNIT_WORDS[m[2]] || null };
+}
+
+function StockCans({ orderId, lineIndex, productName, formulationText, lineQty, lineUnit, rows, stock, takes, onChanged }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
+  const [open, setOpen] = useState(false);
+  const [hl, setHl] = useState(0);
   const [picked, setPicked] = useState(null);
-  const [plQty, setPlQty] = useState("");
-  const [plUnit, setPlUnit] = useState("kg");
+  const [qtyText, setQtyText] = useState("");
+  const [unit, setUnit] = useState("");
+  const [unitTouched, setUnitTouched] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [takeFor, setTakeFor] = useState(null);   // row_id being subtracted
+  const [sugg, setSugg] = useState(null);          // { components, usual }
+  const [review, setReview] = useState(null);      // [{on, canIdx, qty, unit, ...component}]
+  const [takeFor, setTakeFor] = useState(null);    // row_id being subtracted
   const [tQty, setTQty] = useState(""); const [tUnit, setTUnit] = useState("kg");
   const [cam, setCam] = useState(false);
   const videoRef = useRef(null); const streamRef = useRef(null);
+  const nameRef = useRef(null); const qtyRef = useRef(null);
+  const seqRef = useRef(0); const doneQRef = useRef(null);   // query the shown results belong to
   const units = stock?.units || ["g", "kg", "mL", "L"];
   const canManage = !!stock?.can_manage;
-  // Scan results carry `available`; search results don't — derive it from status.
-  const pickedAvail = picked && (picked.available !== undefined
-    ? picked.available : !!(picked.active && picked.status === "in_stock"));
+  const line = stockLineBase(lineQty, lineUnit);
+  const defaultUnit = line.mass ? "kg" : "L";
 
   const time = (iso) => { try { return new Date(iso).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }); } catch { return ""; } };
 
-  const findByCode = async () => {
-    if (!code.trim()) return;
-    setBusy(true);
-    try { const r = await api.get(`/stock/scan/${encodeURIComponent(code.trim())}`); 
-      if (!r.data.available) { toast.error("That can is not in stock."); }
-      setPicked(r.data); setPlUnit(r.data.base_unit || "kg"); setResults([]);
-    } catch (e) { toast.error(e.response?.data?.detail || "Can not found"); }
-    finally { setBusy(false); }
+  // ── search (ranked by this line's oil on the server) ──
+  const runSearch = (q) => {
+    const seq = ++seqRef.current;
+    const p = api.get("/stock/search", { params: { q: q.trim(), product: productName || "", text: formulationText || "" } })
+      .then(r => { if (seq === seqRef.current) { setResults(r.data || []); setHl(0); doneQRef.current = q.trim(); } return r.data || []; })
+      .catch(() => { if (seq === seqRef.current) setResults([]); return []; });
+    return p;
   };
-  const runSearch = async (q) => {
-    setQuery(q);
-    if (q.trim().length < 2) { setResults([]); return; }
-    try { const r = await api.get(`/stock/search?q=${encodeURIComponent(q.trim())}`); setResults(r.data || []); } catch { setResults([]); }
+  const debRef = useRef(null);
+  const onQuery = (v) => {
+    setQuery(v); setPicked(null); setOpen(true);
+    clearTimeout(debRef.current);
+    debRef.current = setTimeout(() => runSearch(v), 120);
   };
-  const addCan = async () => {
-    if (!picked) return;
+  const choose = (c) => {
+    if (!c) return;
+    setPicked(c); setQuery(c.item_name || ""); setOpen(false); setResults([]);
+    setTimeout(() => qtyRef.current?.focus(), 0);
+  };
+  const focusNextLine = () => {
+    const nx = document.querySelector(`[data-can-input="${lineIndex + 1}"]`);
+    if (nx) nx.focus();
+  };
+  const onNameKey = async (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); setOpen(true); setHl(h => Math.min(h + 1, Math.max(results.length - 1, 0))); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setHl(h => Math.max(h - 1, 0)); }
+    else if (e.key === "Escape") { setOpen(false); }
+    else if (e.key === "Enter") {
+      e.preventDefault();
+      if (picked) { qtyRef.current?.focus(); return; }
+      if (!query.trim()) { focusNextLine(); return; }
+      clearTimeout(debRef.current);
+      // make sure the list matches what was typed before picking from it
+      const fresh = doneQRef.current === query.trim();
+      const list = fresh ? results : await runSearch(query);
+      if (!list.length) { toast.error("No can in stock matches that"); return; }
+      choose(list[fresh ? Math.min(hl, list.length - 1) : 0]);
+    }
+  };
+  const onQtyChange = (v) => {
+    setQtyText(v);
+    const { n, unit: u } = stockParseQty(v);
+    if (u) { setUnit(u); setUnitTouched(true); }
+    else if (!unitTouched && n > 0) setUnit(stockGuessUnit(n, line));
+  };
+  const resetEntry = () => { setPicked(null); setQuery(""); setQtyText(""); setUnit(""); setUnitTouched(false); setResults([]); };
+  const addPicked = async () => {
+    if (!picked) { nameRef.current?.focus(); return; }
+    const { n, unit: u } = stockParseQty(qtyText);
+    const qty = n > 0 ? n : 0;
+    const un = u || unit || (qty ? stockGuessUnit(qty, line) : defaultUnit);
     setBusy(true);
     try {
-      await api.post(`/orders/${orderId}/formulation/cans`, { line_index: lineIndex, tag: picked.tag, planned_qty: Number(plQty) || 0, planned_unit: plUnit });
-      toast.success("Can added"); setPicking(false); setPicked(null); setCode(""); setQuery(""); setResults([]); setPlQty("");
-      stopCam(); onChanged && onChanged();
+      await api.post(`/orders/${orderId}/formulation/cans`, { line_index: lineIndex, tag: picked.tag, planned_qty: qty, planned_unit: un });
+      toast.success(`${picked.item_name} added`);
+      resetEntry(); onChanged && onChanged();
+      setTimeout(() => nameRef.current?.focus(), 0);
     } catch (e) { toast.error(e.response?.data?.detail || "Could not add can"); }
     finally { setBusy(false); }
   };
+  const onQtyKey = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); addPicked(); }
+    else if (e.key === "Escape") { resetEntry(); nameRef.current?.focus(); }
+  };
+
+  // ── read the formulation text into can rows (debounced while typing) ──
+  useEffect(() => {
+    if (!canManage) return;
+    const t = setTimeout(() => {
+      api.post("/stock/suggest", { product_name: productName || "", formulation: formulationText || "", qty: Number(lineQty) || null, unit: lineUnit || "" })
+        .then(r => setSugg(r.data)).catch(() => setSugg(null));
+    }, 500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [formulationText, productName, canManage]);
+
+  const linked = new Set(rows.map(r => r.item_name));
+  const fromText = (sugg?.components || []).filter(c => c.item_name && c.cans?.length && !linked.has(c.item_name));
+  const notInStock = (sugg?.components || []).filter(c => !c.item_name);
+  const startReview = () => setReview(fromText.map(c => ({ ...c, on: true, canIdx: 0, qtyS: c.qty != null ? String(c.qty) : "", unitS: c.unit || defaultUnit })));
+  const addReviewed = async (list) => {
+    const todo = list.filter(c => c.on);
+    if (!todo.length) return;
+    setBusy(true);
+    let ok = 0;
+    for (const c of todo) {
+      const can = c.cans[c.canIdx || 0];
+      try {
+        await api.post(`/orders/${orderId}/formulation/cans`, { line_index: lineIndex, tag: can.tag, planned_qty: Number(c.qtyS ?? c.qty) || 0, planned_unit: c.unitS || c.unit || defaultUnit });
+        ok++;
+      } catch (e) { toast.error(`${c.item_name}: ${e.response?.data?.detail || "could not add"}`); }
+    }
+    setBusy(false); setReview(null);
+    if (ok) { toast.success(`${ok} can${ok > 1 ? "s" : ""} added`); onChanged && onChanged(); }
+  };
+  const pickUsual = async (itemName) => {
+    const list = await runSearch(itemName);
+    const c = list.find(x => x.item_name === itemName) || list[0];
+    if (c) choose(c); else toast.error("None in stock");
+  };
+
+  // ── existing rows ──
   const removeRow = async (row) => {
     if (!window.confirm("Remove this can from the formulation?")) return;
     try { await api.delete(`/orders/${orderId}/formulation/cans/${row.row_id}`); toast.success("Removed"); onChanged && onChanged(); }
@@ -2211,6 +2322,19 @@ function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChan
       toast.success("Subtracted from stock"); setTakeFor(null); onChanged && onChanged();
     } catch (e) { toast.error(e.response?.data?.detail || "Subtraction failed"); }
     finally { setBusy(false); }
+  };
+  const pendingTake = rows.filter(r => !r.group_id && Number(r.planned_qty) > 0);
+  const takeAll = async () => {
+    const lines = pendingTake.map(r => `• ${r.item_name} (${r.tag}): ${r.planned_qty} ${r.planned_unit}`).join("\n");
+    if (!window.confirm(`Subtract these planned amounts from stock?\n\n${lines}`)) return;
+    setBusy(true);
+    let ok = 0;
+    for (const r of pendingTake) {
+      try { await api.post(`/orders/${orderId}/formulation/cans/${r.row_id}/take`, { qty: Number(r.planned_qty), unit: r.planned_unit || defaultUnit }); ok++; }
+      catch (e) { toast.error(`${r.item_name}: ${e.response?.data?.detail || "subtraction failed"}`); }
+    }
+    setBusy(false);
+    if (ok) { toast.success(`Subtracted ${ok} can${ok > 1 ? "s" : ""}`); onChanged && onChanged(); }
   };
   const undo = async (row) => {
     if (!window.confirm("Undo this subtraction? The oil goes back into the can.")) return;
@@ -2234,7 +2358,17 @@ function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChan
       const det = new window.BarcodeDetector({ formats: ["qr_code"] });
       const tick = async () => {
         if (!streamRef.current || !videoRef.current) return;
-        try { const codes = await det.detect(videoRef.current); if (codes && codes[0]) { setCode(codes[0].rawValue || ""); stopCam(); setTimeout(findByCode, 50); return; } } catch {}
+        try {
+          const codes = await det.detect(videoRef.current);
+          if (codes && codes[0]) {
+            stopCam();
+            const raw = codes[0].rawValue || "";
+            try { const r = await api.get(`/stock/scan/${encodeURIComponent(raw)}`);
+              if (!r.data.available) toast.error("That can is not in stock."); else choose(r.data);
+            } catch (e) { toast.error(e.response?.data?.detail || "Can not found"); }
+            return;
+          }
+        } catch {}
         requestAnimationFrame(tick);
       };
       requestAnimationFrame(tick);
@@ -2252,60 +2386,99 @@ function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChan
     }
   }));
 
+  const fmtQ = (c) => c.qty != null ? `${c.qty} ${c.unit || ""}` : "amount?";
+
   return (
     <div className="mt-2 rounded-md border border-cyan-200 bg-cyan-50/40 dark:bg-cyan-950/10 p-2 space-y-2" data-testid={`stock-cans-${lineIndex}`}>
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold text-cyan-800 dark:text-cyan-300">Stock cans</span>
-        {canManage ? (
-          <Button type="button" variant="outline" size="sm" className="h-7 text-xs" onClick={() => setPicking(v => !v)} data-testid={`add-can-${lineIndex}`}>
-            {picking ? "Close" : "+ Add can from stock"}
+        {!canManage && <span className="text-[11px] text-muted-foreground">View only</span>}
+        {canManage && pendingTake.length > 1 && (
+          <Button type="button" size="sm" className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700" disabled={busy} onClick={takeAll} data-testid={`take-all-${lineIndex}`}>
+            Subtract all planned ({pendingTake.length})
           </Button>
-        ) : <span className="text-[11px] text-muted-foreground">View only</span>}
+        )}
       </div>
 
+      {/* cans read from the formulation text */}
+      {canManage && fromText.length > 0 && !review && (
+        <div className="rounded-md border border-violet-200 bg-violet-50/70 dark:bg-violet-950/20 p-1.5 text-[11px] flex items-center gap-2 flex-wrap" data-testid={`from-text-${lineIndex}`}>
+          <span className="font-semibold text-violet-700 dark:text-violet-300">From formulation:</span>
+          {fromText.map((c, k) => <span key={k} className="rounded bg-white/80 dark:bg-slate-900 border px-1.5 py-0.5">{c.item_name} · {fmtQ(c)}</span>)}
+          <span className="ml-auto flex gap-1">
+            <Button type="button" size="sm" className="h-6 text-[11px]" disabled={busy || fromText.some(c => c.qty == null)} onClick={() => addReviewed(fromText.map(c => ({ ...c, on: true, canIdx: 0 })))} data-testid={`add-from-text-${lineIndex}`}>Add all</Button>
+            <Button type="button" variant="outline" size="sm" className="h-6 text-[11px]" onClick={startReview}>Review</Button>
+          </span>
+        </div>
+      )}
+      {canManage && notInStock.length > 0 && !review && (
+        <div className="text-[10px] text-muted-foreground">Not in stock app: {notInStock.map(c => c.label).join(", ")}</div>
+      )}
+      {review && (
+        <div className="rounded-md border border-violet-200 bg-white dark:bg-slate-900 p-2 space-y-1.5" data-testid={`review-${lineIndex}`}>
+          {review.map((c, k) => (
+            <div key={k} className="flex items-center gap-1.5 flex-wrap text-xs">
+              <input type="checkbox" checked={c.on} onChange={e => setReview(rv => rv.map((x, j) => j === k ? { ...x, on: e.target.checked } : x))} />
+              <span className="font-medium min-w-[90px]">{c.item_name}</span>
+              <select className="h-7 rounded border bg-transparent px-1 text-[11px] max-w-[190px]" value={c.canIdx}
+                onChange={e => setReview(rv => rv.map((x, j) => j === k ? { ...x, canIdx: Number(e.target.value) } : x))}>
+                {c.cans.map((cn, ci) => <option key={cn.tag} value={ci}>{cn.supplier_code} · {cn.tag} · {cn.current_qty}{cn.base_unit}</option>)}
+              </select>
+              <input className="h-7 w-16 rounded border bg-transparent px-1 text-xs" inputMode="decimal" value={c.qtyS}
+                onChange={e => setReview(rv => rv.map((x, j) => j === k ? { ...x, qtyS: e.target.value } : x))} />
+              <select className="h-7 rounded border bg-transparent px-1 text-xs" value={c.unitS}
+                onChange={e => setReview(rv => rv.map((x, j) => j === k ? { ...x, unitS: e.target.value } : x))}>
+                {units.map(u => <option key={u} value={u}>{u}</option>)}
+              </select>
+              {c.filled && <span className="text-[10px] text-muted-foreground">(rest of the line)</span>}
+            </div>
+          ))}
+          <div className="flex gap-1.5 pt-1">
+            <Button type="button" size="sm" className="h-7 text-xs" disabled={busy || !review.some(c => c.on)} onClick={() => addReviewed(review)}>Add {review.filter(c => c.on).length} cans</Button>
+            <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setReview(null)}>Cancel</Button>
+          </div>
+        </div>
+      )}
+
       {/* existing rows */}
-      {rows.length === 0 && !picking && <div className="text-[11px] text-muted-foreground">No cans linked. Text formulation above still applies.</div>}
+      {rows.length === 0 && !canManage && <div className="text-[11px] text-muted-foreground">No cans linked. Text formulation above still applies.</div>}
       {rows.map(row => {
         const taken = !!row.group_id;
         return (
-          <div key={row.row_id} className="rounded-md border bg-white dark:bg-slate-900 p-2 text-xs space-y-1" data-testid={`can-row-${row.row_id}`}>
+          <div key={row.row_id} className="rounded-md border bg-white dark:bg-slate-900 px-2 py-1.5 text-xs" data-testid={`can-row-${row.row_id}`}>
             <div className="flex items-center gap-2 flex-wrap">
               <span className="font-semibold">{row.item_name}</span>
               {row.supplier_code && <Badge variant="outline" className="text-[10px]">{row.supplier_code}</Badge>}
               <span className="font-mono text-[11px] text-muted-foreground">{row.tag}</span>
+              {!taken && row.planned_qty ? <span className="text-[11px]">· {row.planned_qty} {row.planned_unit || ""}</span> : null}
+              {row.location && <span className="text-[11px] text-muted-foreground">📍 {row.location}</span>}
+              <span className="text-[11px] text-muted-foreground">books {row.books_qty != null ? `${row.books_qty} ${row.base_unit || ""}` : "—"}</span>
               {taken ? <Badge className="bg-emerald-600 text-[10px]">Subtracted ✓</Badge> : null}
+              <span className="ml-auto flex items-center gap-1">
+                {taken ? (
+                  stock?.can_undo
+                    ? <Button type="button" variant="ghost" size="sm" className="h-6 text-[11px] text-amber-600" onClick={() => undo(row)}>Undo</Button>
+                    : <span className="text-[10px] text-muted-foreground">Undo: admin only</span>
+                ) : canManage && takeFor !== row.row_id ? (
+                  <>
+                    <Button type="button" size="sm" className="h-6 text-[11px] bg-emerald-600 hover:bg-emerald-700" onClick={() => { setTakeFor(row.row_id); setTQty(String(row.planned_qty || "")); setTUnit(row.planned_unit || defaultUnit); }} data-testid={`use-can-${row.row_id}`}>Used</Button>
+                    <Button type="button" variant="ghost" size="sm" className="h-6 text-[11px] text-muted-foreground" onClick={() => removeRow(row)}>✕</Button>
+                  </>
+                ) : !canManage ? <span className="text-[10px] text-muted-foreground">Not yet used</span> : null}
+              </span>
             </div>
-            {row.location && <div className="text-[11px] text-muted-foreground">📍 {row.location}</div>}
-            <div className="text-[11px] text-muted-foreground">
-              Books: {row.books_qty != null ? `${row.books_qty} ${row.base_unit || ""}` : "—"}
-              {!taken && row.planned_qty ? ` · planned ${row.planned_qty} ${row.planned_unit || ""}` : ""}
-            </div>
-            {taken ? (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-emerald-700 dark:text-emerald-400">Used {row.taken_qty} {row.taken_unit} · {row.taken_by} · {time(row.taken_at)}</span>
-                {stock?.can_undo
-                  ? <Button type="button" variant="ghost" size="sm" className="h-6 text-[11px] text-amber-600" onClick={() => undo(row)}>Undo</Button>
-                  : <span className="text-[10px] text-muted-foreground">Undo: admin only</span>}
+            {taken && <div className="text-[11px] text-emerald-700 dark:text-emerald-400">Used {row.taken_qty} {row.taken_unit} · {row.taken_by} · {time(row.taken_at)}</div>}
+            {!taken && canManage && takeFor === row.row_id && (
+              <div className="flex items-end gap-1.5 flex-wrap mt-1">
+                <div><div className="text-[10px] text-muted-foreground">Actual used</div>
+                  <Input autoFocus value={tQty} onChange={e => setTQty(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && Number(tQty) > 0) { e.preventDefault(); doTake(row); } if (e.key === "Escape") setTakeFor(null); }} inputMode="decimal" className="h-7 w-20 text-xs" /></div>
+                <select className="h-7 rounded border bg-transparent px-1 text-xs" value={tUnit} onChange={e => setTUnit(e.target.value)}>
+                  {units.map(u => <option key={u} value={u}>{u}</option>)}
+                </select>
+                <Button type="button" size="sm" className="h-7 text-xs" disabled={busy || !(Number(tQty) > 0)} onClick={() => doTake(row)}>Subtract</Button>
+                <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setTakeFor(null)}>Cancel</Button>
               </div>
-            ) : canManage ? (
-              takeFor === row.row_id ? (
-                <div className="flex items-end gap-1.5 flex-wrap">
-                  <div><div className="text-[10px] text-muted-foreground">Actual used</div>
-                    <Input value={tQty} onChange={e => setTQty(e.target.value)} inputMode="decimal" className="h-7 w-20 text-xs" /></div>
-                  <Select value={tUnit} onValueChange={setTUnit}>
-                    <SelectTrigger className="h-7 w-16 text-xs"><SelectValue /></SelectTrigger>
-                    <SelectContent>{units.map(u => <SelectItem key={u} value={u} className="text-xs">{u}</SelectItem>)}</SelectContent>
-                  </Select>
-                  <Button type="button" size="sm" className="h-7 text-xs" disabled={busy || !(Number(tQty) > 0)} onClick={() => doTake(row)}>Confirm</Button>
-                  <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setTakeFor(null)}>Cancel</Button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <Button type="button" size="sm" className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700" onClick={() => { setTakeFor(row.row_id); setTQty(String(row.planned_qty || "")); setTUnit(row.planned_unit || "kg"); }} data-testid={`use-can-${row.row_id}`}>Used – subtract from stock</Button>
-                  <Button type="button" variant="ghost" size="sm" className="h-7 text-[11px] text-muted-foreground" onClick={() => removeRow(row)}>Remove</Button>
-                </div>
-              )
-            ) : <span className="text-[10px] text-muted-foreground">Not yet used</span>}
+            )}
           </div>
         );
       })}
@@ -2318,53 +2491,58 @@ function StockCans({ orderId, lineIndex, productName, rows, stock, takes, onChan
         </div>
       )}
 
-      {/* picker */}
-      {picking && canManage && (
-        <div className="rounded-md border bg-white dark:bg-slate-900 p-2 space-y-2">
-          {!picked ? (
-            <>
-              <div className="flex items-end gap-1.5">
-                <div className="flex-1"><div className="text-[10px] text-muted-foreground">Scan or type the can code</div>
-                  <Input value={code} onChange={e => setCode(e.target.value)} placeholder="e.g. 5Z8D59" className="h-8 text-xs" onKeyDown={e => { if (e.key === "Enter") findByCode(); }} /></div>
-                <Button type="button" size="sm" className="h-8 text-xs" disabled={busy || !code.trim()} onClick={findByCode}>Find</Button>
-                {camSupported && <Button type="button" variant="outline" size="sm" className="h-8 text-xs" onClick={cam ? stopCam : startCam}>{cam ? "Stop" : "Camera"}</Button>}
-              </div>
-              {cam && <video ref={videoRef} className="w-full max-h-48 rounded-md bg-black" muted playsInline />}
-              <div>
-                <div className="text-[10px] text-muted-foreground">or search by oil</div>
-                <Input value={query} onChange={e => runSearch(e.target.value)} placeholder="Search oil, code…" className="h-8 text-xs" />
-                {results.length > 0 && (
-                  <div className="mt-1 max-h-40 overflow-y-auto space-y-1">
-                    {results.map(c => (
-                      <button type="button" key={c.id} onClick={() => { setPicked(c); setPlUnit(c.base_unit || "kg"); }} className="w-full text-left rounded border p-1.5 hover:bg-cyan-50 dark:hover:bg-cyan-950/20">
-                        <div className="text-xs font-medium">{c.item_name} <span className="font-mono text-[10px] text-muted-foreground">{c.tag}</span></div>
-                        <div className="text-[11px] text-muted-foreground">{c.supplier_code} · {c.current_qty} {c.base_unit} · {c.location}</div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="space-y-2">
-              <div className="text-xs">
-                <span className="font-semibold">{picked.item_name}</span> <Badge variant="outline" className="text-[10px]">{picked.supplier_code}</Badge> <span className="font-mono text-[11px] text-muted-foreground">{picked.tag}</span>
-                <div className="text-[11px] text-muted-foreground">📍 {picked.location}</div>
-                <div className="text-[11px] text-muted-foreground">In books: {picked.current_qty} {picked.base_unit}</div>
-                {!pickedAvail && <div className="text-[11px] text-red-600">This can is not in stock.</div>}
-              </div>
-              <div className="flex items-end gap-1.5">
-                <div><div className="text-[10px] text-muted-foreground">Planned amount</div>
-                  <Input value={plQty} onChange={e => setPlQty(e.target.value)} inputMode="decimal" className="h-8 w-24 text-xs" /></div>
-                <Select value={plUnit} onValueChange={setPlUnit}>
-                  <SelectTrigger className="h-8 w-16 text-xs"><SelectValue /></SelectTrigger>
-                  <SelectContent>{units.map(u => <SelectItem key={u} value={u} className="text-xs">{u}</SelectItem>)}</SelectContent>
-                </Select>
-                <Button type="button" size="sm" className="h-8 text-xs" disabled={busy || !pickedAvail} onClick={addCan}>Add to formulation</Button>
-                <Button type="button" variant="ghost" size="sm" className="h-8 text-xs" onClick={() => setPicked(null)}>Back</Button>
-              </div>
+      {/* quick entry: name → Enter → amount → Enter → next can */}
+      {canManage && (
+        <div className="space-y-1">
+          <div className="flex items-center gap-1.5">
+            <div className="relative flex-1 min-w-0">
+              <Input ref={nameRef} value={query} data-can-input={lineIndex} data-testid={`can-input-${lineIndex}`}
+                onChange={e => onQuery(e.target.value)}
+                onFocus={() => { setOpen(true); if (!query.trim() && !picked) runSearch(""); }}
+                onBlur={() => setTimeout(() => setOpen(false), 150)}
+                onKeyDown={onNameKey}
+                placeholder="Can: type oil, supplier or code…" className="h-8 text-xs" autoComplete="off" />
+              {open && !picked && results.length > 0 && (
+                <div className="absolute z-50 left-0 right-0 mt-1 max-h-56 overflow-y-auto rounded-md border bg-white dark:bg-slate-900 shadow-lg">
+                  {!query.trim() && <div className="px-2 pt-1 text-[10px] text-muted-foreground">For {productName || "this item"}</div>}
+                  {results.map((c, k) => (
+                    <button type="button" key={c.id} onMouseDown={e => { e.preventDefault(); choose(c); }} onMouseEnter={() => setHl(k)}
+                      className={`w-full text-left px-2 py-1 text-xs flex items-center gap-2 ${k === hl ? "bg-cyan-100 dark:bg-cyan-900/40" : ""}`}>
+                      <span className="font-medium truncate">{c.item_name}</span>
+                      <span className="text-[10px] rounded border px-1">{c.supplier_code}</span>
+                      {c.line_match >= 3 && <span className="text-[10px] text-cyan-700">this oil</span>}
+                      {c.line_match > 0 && c.line_match < 3 && <span className="text-[10px] text-violet-600">{c.line_match === 4 ? "in formulation" : "usually"}</span>}
+                      <span className="ml-auto text-[10px] text-muted-foreground whitespace-nowrap">{c.current_qty}{c.base_unit} · <span className="font-mono">{c.tag}</span></span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <Input ref={qtyRef} value={qtyText} onChange={e => onQtyChange(e.target.value)} onKeyDown={onQtyKey}
+              inputMode="decimal" placeholder="Amount" className="h-8 w-20 text-xs" data-testid={`can-qty-${lineIndex}`} />
+            <select className="h-8 rounded-md border bg-transparent px-1 text-xs" value={unit || defaultUnit}
+              onChange={e => { setUnit(e.target.value); setUnitTouched(true); }} tabIndex={-1}>
+              {units.map(u => <option key={u} value={u}>{u}</option>)}
+            </select>
+            <Button type="button" size="sm" className="h-8 text-xs" disabled={busy || !picked} onClick={addPicked}>Add</Button>
+            {camSupported && <Button type="button" variant="outline" size="sm" className="h-8 text-xs px-2" onClick={cam ? stopCam : startCam} title="Scan can QR">{cam ? "Stop" : "Scan"}</Button>}
+          </div>
+          {cam && <video ref={videoRef} className="w-full max-h-48 rounded-md bg-black" muted playsInline />}
+          {picked && (
+            <div className="text-[11px] text-muted-foreground">
+              <span className="font-mono">{picked.tag}</span> · {picked.supplier_code} · 📍 {picked.location || "—"} · in books {picked.current_qty} {picked.base_unit}
             </div>
           )}
+          {!picked && (sugg?.usual || []).length > 0 && (
+            <div className="flex items-center gap-1 flex-wrap text-[10px]">
+              <span className="text-muted-foreground">Usually:</span>
+              {sugg.usual.map(u => (
+                <button type="button" key={u.item_name} onClick={() => pickUsual(u.item_name)}
+                  className="rounded-full border px-2 py-0.5 hover:bg-cyan-100 dark:hover:bg-cyan-900/40" title={`Used in ${u.count} past orders`}>{u.item_name}</button>
+              ))}
+            </div>
+          )}
+          <div className="text-[10px] text-muted-foreground">Enter picks · Enter adds · Enter on an empty box goes to the next item</div>
         </div>
       )}
     </div>
