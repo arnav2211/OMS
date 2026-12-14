@@ -38,6 +38,23 @@ def _num(s):
         return 0.0
 
 
+_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(ml|ltr|litre|liter|l|kg|gm|gms|g)\b", re.I)
+
+
+def full_name(name, sku):
+    """Flipkart cuts the product title on the invoice (e.g. "... Oil 500" with no unit).
+    Put the pack size back from the SKU ("...-500ML") so the name says "500 ml"."""
+    name = re.sub(r"\s+", " ", (name or "")).strip(" |")
+    m = _SIZE.search(sku or "")
+    if not m or _SIZE.search(name):
+        return name
+    num, unit = m.group(1), m.group(2).lower()
+    unit = {"ltr": "L", "litre": "L", "liter": "L", "l": "L", "gms": "g", "gm": "g"}.get(unit, unit)
+    if re.search(r"\b" + re.escape(num) + r"$", name):
+        return name + " " + unit
+    return f"{name} {num} {unit}"
+
+
 def parse_page(text: str):
     """One label+invoice page -> order dict, or None when the page has no Flipkart order."""
     flat = _one(text)
@@ -100,7 +117,8 @@ def parse_page(text: str):
         parts = [p for p in parts if not re.match(r"(Not eligible for return|IMEI/SrNo)", p, re.I)]
         qty = int(_num(nums[0])) or 1
         total = _num(nums[-1])
-        items.append({"product_name": parts[0] if parts else desc, "sku": parts[1] if len(parts) > 1 else "",
+        sku = parts[1] if len(parts) > 1 else ""
+        items.append({"product_name": full_name(parts[0] if parts else desc, sku), "sku": sku,
                       "hsn": r.group(1), "quantity": qty, "unit": "pcs",
                       "unit_price": round(total / qty, 2), "amount": round(total, 2)})
     if not items:
@@ -109,7 +127,7 @@ def parse_page(text: str):
         if s:
             for it in re.finditer(r"(\d+)\s+(.+?)\s+(\d+)(?=\s+\d+\s|\s*$)", s.group(1)):
                 sku, _, title = it.group(2).partition("|")
-                items.append({"product_name": title.strip() or sku.strip(), "sku": sku.strip(), "quantity": int(it.group(3)),
+                items.append({"product_name": full_name(title.strip() or sku.strip(), sku.strip()), "sku": sku.strip(), "quantity": int(it.group(3)),
                               "unit": "pcs", "unit_price": 0, "amount": 0})
     out["items"] = items
     tp = re.search(r"TOTAL PRICE:\s*([\d,]+(?:\.\d+)?)", flat)
