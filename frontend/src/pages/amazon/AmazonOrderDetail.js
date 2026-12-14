@@ -52,7 +52,9 @@ export default function AmazonOrderDetail() {
 
   const canEditPackaging = isAdmin || (isPacking && order?.status !== "dispatched");
   // Easy Ship is dispatched by Amazon's pickup scan; only self-ship is dispatched by hand.
-  const canDispatch = ["admin", "packaging", "dispatch"].includes(user?.role) && order?.status === "packed" && order?.ship_type === "self_ship";
+  // Flipkart has no API here, so it is dispatched by hand (AWB comes from the label).
+  const isFlipkart = order?.marketplace === "flipkart";
+  const canDispatch = ["admin", "packaging", "dispatch"].includes(user?.role) && order?.status === "packed" && ["self_ship", "flipkart"].includes(order?.ship_type);
   const isDispatched = order?.status === "dispatched";
 
   useEffect(() => { loadOrder(); loadStaff(); }, [id]);
@@ -103,7 +105,7 @@ export default function AmazonOrderDetail() {
     }
     setSaving(true);
     try {
-      await api.put(`/amazon/orders/${id}/dispatch`, { lr_number: lrNumber });
+      await api.put(`/amazon/orders/${id}/dispatch`, { lr_number: order.ship_type === "flipkart" ? (order.flipkart_awb || "") : lrNumber });
       toast.success("Order dispatched");
       setShowDispatch(false);
       loadOrder();
@@ -140,6 +142,7 @@ export default function AmazonOrderDetail() {
             <h1 className="text-lg font-bold font-mono">{order.am_order_number}</h1>
             <p className="text-xs text-muted-foreground font-mono">{order.amazon_order_id}</p>
           </div>
+          <Badge variant="outline" className={isFlipkart ? "border-blue-400 text-blue-700 bg-yellow-50" : "border-orange-400 text-orange-700"}>{isFlipkart ? "Flipkart" : "Amazon"}</Badge>
           <Badge variant="outline" className={`capitalize ${STATUS_BADGE[order.status]}`}>{order.status}</Badge>
         </div>
         <div className="flex gap-2">
@@ -167,7 +170,7 @@ export default function AmazonOrderDetail() {
         const easyGone = ["PickedUp", "AtOriginFC", "AtDestinationFC", "OutForDelivery", "Delivered"].includes(order.easy_ship_status);
         const rows = [
           ["Order received", fmt(order.purchase_date || order.created_at), null],
-          ["Ship-by", fmt(order.latest_ship_date), null],
+          isFlipkart ? ["Hand over by", fmt(order.handover_by), null] : ["Ship-by", fmt(order.latest_ship_date), null],
           ["Packed", fmt(order.packaging?.packed_at), order.status === "new" || order.status === "packaging" ? "not packed yet" : null],
           ["Picked up", order.status === "dispatched" && pickedAt ? fmt(pickedAt) : null,
             order.status === "cancelled" ? "cancelled" :
@@ -223,6 +226,21 @@ export default function AmazonOrderDetail() {
         <CardContent className="space-y-2">
           <div className="flex justify-between"><span className="text-sm text-muted-foreground">Type</span><span className="text-sm capitalize">{order.ship_type?.replace("_", " ")}</span></div>
           <div className="flex justify-between"><span className="text-sm text-muted-foreground">Method</span><span className="text-sm capitalize">{order.shipping_method}</span></div>
+          {isFlipkart && (
+            <>
+              <div className="flex justify-between"><span className="text-sm text-muted-foreground">Courier</span><span className="text-sm">{order.courier_name}</span></div>
+              <div className="flex justify-between items-center">
+                <span className="text-sm text-muted-foreground">AWB</span>
+                <div className="flex items-center gap-1">
+                  <span className="text-sm font-mono">{order.flipkart_awb || "—"}</span>
+                  {order.flipkart_awb && <button onClick={() => copyText(order.flipkart_awb)} className="p-1 hover:bg-accent rounded"><Copy className="w-3 h-3 text-muted-foreground" /></button>}
+                </div>
+              </div>
+              <div className="flex justify-between"><span className="text-sm text-muted-foreground">Payment</span><span className="text-sm">{order.is_cod ? "COD" : "Prepaid"}</span></div>
+              {order.flipkart_invoice_no && <div className="flex justify-between"><span className="text-sm text-muted-foreground">Flipkart invoice</span><span className="text-sm font-mono">{order.flipkart_invoice_no}</span></div>}
+              {order.promise_date && <div className="flex justify-between"><span className="text-sm text-muted-foreground">Customer promise date</span><span className="text-sm">{order.promise_date}</span></div>}
+            </>
+          )}
           {order.ship_type === "self_ship" && (
             <div className="flex justify-between items-center">
               <span className="text-sm text-muted-foreground">Courier</span>
@@ -426,6 +444,9 @@ export default function AmazonOrderDetail() {
             )}
             {order.ship_type === "easy_ship" && (
               <p className="text-sm text-muted-foreground">Easy Ship — no LR number needed. Click dispatch to confirm.</p>
+            )}
+            {order.ship_type === "flipkart" && (
+              <p className="text-sm text-muted-foreground">Flipkart — handed to {order.courier_name || "Ekart"}, AWB <span className="font-mono">{order.flipkart_awb || "—"}</span> (from the label). Click Dispatch to confirm.</p>
             )}
           </div>
           <DialogFooter>

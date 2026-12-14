@@ -39,6 +39,7 @@ const TRACKING_URLS = {
   Delhivery: (lr) => `https://www.delhivery.com/track-v2/package/${lr}`,
   "Delhivery B2B": (lr) => `https://www.delhivery.com/track-v2/package/${lr}`,
   "India Post": (lr) => `https://www.indiapost.gov.in`,
+  Ekart: (lr) => `https://www.ekartlogistics.com/shipmenttrack/${encodeURIComponent(lr)}`,
 };
 
 // Couriers we can pull live status from via /courier-status.

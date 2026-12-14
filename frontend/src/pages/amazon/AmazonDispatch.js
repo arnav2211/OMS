@@ -44,6 +44,21 @@ export default function AmazonDispatch() {
 
   const easyShipOrders = orders.filter(o => o.ship_type === "easy_ship" && o.status === "packed");
   const selfShipOrders = orders.filter(o => o.ship_type === "self_ship" && o.status === "packed");
+  const flipkartOrders = orders.filter(o => o.ship_type === "flipkart" && o.status === "packed");
+  // Flipkart: no API, so the team dispatches when Ekart collects (AWB is already on the label).
+  const [selectedFk, setSelectedFk] = useState(new Set());
+  const toggleFk = (id) => setSelectedFk(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const dispatchFk = async () => {
+    if (selectedFk.size === 0) return toast.error("Select the Flipkart orders Ekart collected");
+    setDispatching(true);
+    try {
+      const res = await api.post("/amazon/orders/bulk-dispatch", { order_ids: [...selectedFk] });
+      toast.success(`${res.data.dispatched} Flipkart order${res.data.dispatched === 1 ? "" : "s"} dispatched`);
+      setSelectedFk(new Set());
+      loadOrders();
+    } catch (err) { toast.error(err.response?.data?.detail || "Failed"); }
+    finally { setDispatching(false); }
+  };
 
   // Easy Ship - bulk dispatch
   const toggleEasySelect = (id) => {
@@ -105,7 +120,7 @@ export default function AmazonDispatch() {
   return (
     <div className="space-y-4" data-testid="amazon-dispatch-page">
       <div className="flex items-center justify-between">
-        <h1 className="text-xl font-bold">Amazon Dispatch</h1>
+        <h1 className="text-xl font-bold">Amazon &amp; Flipkart Dispatch</h1>
         <Button variant="outline" size="sm" onClick={loadOrders}><RefreshCw className="w-4 h-4" /></Button>
       </div>
 
@@ -113,7 +128,56 @@ export default function AmazonDispatch() {
         <TabsList>
           <TabsTrigger value="easy_ship" data-testid="tab-easy-ship">Easy Ship ({easyShipOrders.length})</TabsTrigger>
           <TabsTrigger value="self_ship" data-testid="tab-self-ship">Self Ship ({selfShipOrders.length})</TabsTrigger>
+          <TabsTrigger value="flipkart" data-testid="tab-flipkart">Flipkart ({flipkartOrders.length})</TabsTrigger>
         </TabsList>
+
+        {/* Flipkart Tab */}
+        <TabsContent value="flipkart">
+          <Card>
+            <CardHeader className="pb-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <CardTitle className="text-base">Flipkart Orders — Hand over to Ekart</CardTitle>
+                <div className="flex items-center gap-2">
+                  <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setSelectedFk(selectedFk.size === flipkartOrders.length ? new Set() : new Set(flipkartOrders.map(o => o.id)))}>
+                    {selectedFk.size === flipkartOrders.length && flipkartOrders.length ? "Clear" : "Select all"}
+                  </Button>
+                  <Button size="sm" className="h-8 text-xs" disabled={dispatching || selectedFk.size === 0} onClick={dispatchFk} data-testid="fk-dispatch-btn">
+                    <Truck className="w-3 h-3 mr-1" /> Dispatch selected ({selectedFk.size})
+                  </Button>
+                </div>
+              </div>
+            </CardHeader>
+            <CardContent className="p-0">
+              <div className="overflow-x-auto">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-8"></TableHead>
+                      <TableHead className="text-xs uppercase">Order</TableHead>
+                      <TableHead className="text-xs uppercase">Customer</TableHead>
+                      <TableHead className="text-xs uppercase">Amount</TableHead>
+                      <TableHead className="text-xs uppercase">AWB</TableHead>
+                      <TableHead className="text-xs uppercase">Hand over by</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {flipkartOrders.length === 0 && <TableRow><TableCell colSpan={6} className="text-center py-8 text-muted-foreground">No packed Flipkart orders</TableCell></TableRow>}
+                    {flipkartOrders.map(o => (
+                      <TableRow key={o.id} data-testid={`fk-row-${o.id}`}>
+                        <TableCell><Checkbox checked={selectedFk.has(o.id)} onCheckedChange={() => toggleFk(o.id)} /></TableCell>
+                        <TableCell><Link to={`/amazon-orders/${o.id}`} className="font-mono text-sm text-primary hover:underline">{o.am_order_number}</Link></TableCell>
+                        <TableCell className="text-sm">{o.customer_name}</TableCell>
+                        <TableCell className="text-sm font-mono">{"\u20B9"}{o.grand_total?.toLocaleString("en-IN")}{o.is_cod ? " · COD" : ""}</TableCell>
+                        <TableCell className="text-xs font-mono">{o.flipkart_awb || "—"}</TableCell>
+                        <TableCell className="text-xs">{o.handover_by ? new Date(o.handover_by).toLocaleDateString("en-IN", { day: "2-digit", month: "short" }) : "—"}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            </CardContent>
+          </Card>
+        </TabsContent>
 
         {/* Easy Ship Tab */}
         <TabsContent value="easy_ship">

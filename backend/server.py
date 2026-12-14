@@ -18,6 +18,7 @@ import time
 import contextvars
 import collections
 import stock_match   # formulation shorthand -> stock cans (pure functions)
+import flipkart_pdf  # Flipkart label+invoice PDF parser (pure functions)
 import aiofiles
 import requests
 import phonenumbers
@@ -5017,7 +5018,8 @@ async def media_orders(view: str = "todo", source: str = "all", q: str = "", use
         async for o in db.amazon_orders.find(aflt, proj).sort("created_at", -1).limit(800):
             ship = _media_shipping(o)
             if not ship["courier"] and not o.get("shipping_method"):
-                ship.update(method="courier", courier="Amazon " + ("Easy Ship" if str(o.get("ship_type") or "").lower() != "self_ship" else "self-ship"))
+                ship.update(method="courier", courier="Flipkart (Ekart)" if o.get("ship_type") == "flipkart" else
+                            "Amazon " + ("Easy Ship" if str(o.get("ship_type") or "").lower() != "self_ship" else "self-ship"))
             out.append({"source": "amazon", "id": o["id"], "order_number": o.get("am_order_number") or o.get("amazon_order_id"),
                         "amazon_order_id": o.get("amazon_order_id"), "customer_name": o.get("customer_name"),
                         "created_at": o.get("created_at"), "status": o.get("status"), "ship_by": o.get("latest_ship_date"),
@@ -7505,13 +7507,28 @@ async def _amazon_mark_repeats() -> int:
 
 @api_router.post("/amazon/upload-pdf")
 async def upload_amazon_pdf(file: UploadFile = File(...), user=Depends(get_current_user)):
-    """Fill in the buyer details the seller API does not give (name, street,
-    phone) on orders the API already synced. Never creates orders."""
+    """One upload for both marketplaces, detected from the PDF itself:
+    - Amazon packing slip / tax invoice: fills in the buyer details the seller API
+      does not give on orders the API already synced (never creates orders);
+    - Flipkart label + invoice PDF: Flipkart has no API here, so each shipment in
+      the PDF becomes an order (FK-xxxx) in the same Amazon orders list."""
     if user["role"] not in ["admin", "media", "dispatch", "packaging"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     raw = await file.read()
     if len(raw) > 40 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="PDF too large")
+    try:
+        from pypdf import PdfReader
+        import io as _io
+        pages = [(pg.extract_text() or "") for pg in PdfReader(_io.BytesIO(raw)).pages]
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not read the PDF: {e}")
+    if flipkart_pdf.looks_like_flipkart("\n".join(pages)):
+        fk = flipkart_pdf.parse_flipkart_pdf_pages(pages)
+        if not fk:
+            raise HTTPException(status_code=400, detail="This looks like a Flipkart PDF but no order could be read from it. Upload the Flipkart label + invoice PDF.")
+        res = await _flipkart_import(fk, user)
+        return {"marketplace": "flipkart", "found": len(fk), "updated": [], "not_synced": [], "pin_mismatch": [], **res}
     try:
         parsed = parse_amazon_buyer_pdf(raw)
     except Exception as e:
@@ -7571,6 +7588,76 @@ async def _amazon_enrich(parsed: dict, user: dict) -> dict:
     if res["updated"]:
         await _amazon_mark_repeats()
     return res
+
+
+async def get_next_fk_number():
+    """Flipkart orders get their own series, FK-0001, FK-0002, ..."""
+    counter = await db.amazon_counter.find_one_and_update(
+        {"_id": "flipkart_order_counter"}, {"$inc": {"seq": 1}}, upsert=True,
+        return_document=True, projection={"_id": 0, "seq": 1})
+    return f"FK-{counter['seq']:04d}"
+
+
+def _fk_handover_iso(day_month: str, order_date: str) -> str:
+    """'14-12' (HBD on the label, no year) -> end of that day IST, year from the order date."""
+    m = re.match(r"(\d{2})-(\d{2})$", day_month or "")
+    if not m:
+        return ""
+    try:
+        od = datetime.fromisoformat(order_date) if order_date else datetime.now(IST)
+        d, mo = int(m.group(1)), int(m.group(2))
+        yr = od.year + (1 if mo < od.month else 0)
+        return datetime(yr, mo, d, 23, 59, tzinfo=IST).isoformat()
+    except (ValueError, TypeError):
+        return ""
+
+
+async def _flipkart_import(orders: list, user: dict) -> dict:
+    """Create one order per Flipkart shipment (keyed by AWB). Uploading the same PDF
+    again changes nothing; a new AWB on a known order id is a separate shipment."""
+    now = datetime.now(timezone.utc).isoformat()
+    created, already = [], []
+    for o in orders:
+        key = {"flipkart_awb": o["awb"]} if o["awb"] else {"amazon_order_id": o["flipkart_order_id"], "marketplace": "flipkart"}
+        ex = await db.amazon_orders.find_one(key, {"_id": 0, "am_order_number": 1})
+        if ex:
+            already.append(ex.get("am_order_number"))
+            continue
+        doc = {
+            "id": str(uuid.uuid4()),
+            "am_order_number": await get_next_fk_number(),
+            "marketplace": "flipkart",
+            "amazon_order_id": o["flipkart_order_id"],      # same field as Amazon so search / detail / packing all work
+            "flipkart_order_id": o["flipkart_order_id"],
+            "flipkart_awb": o["awb"],
+            "flipkart_invoice_no": o.get("invoice_no", ""),
+            "ship_type": "flipkart",
+            "shipping_method": "courier",
+            "courier_name": o.get("courier") or "Ekart",
+            "customer_name": o["name"] or f"Flipkart customer ({o.get('city') or 'India'})",
+            "address": o["address"] or o["address_public"], "phone": "",
+            "address_public": o["address_public"], "buyer_pincode": o["pincode"],
+            "has_buyer_pii": bool(o["name"]),
+            "items": o["items"],
+            "grand_total": o["grand_total"],
+            "is_cod": o["is_cod"],
+            "purchase_date": o.get("order_date") or now,
+            "handover_by": _fk_handover_iso(o.get("handover_by"), o.get("order_date")),
+            "promise_date": o.get("promise_date", ""),
+            "status": "new",
+            "packaging": {"item_packed_by": [], "box_packed_by": [], "checked_by": [],
+                          "item_images": {}, "order_images": [], "packed_box_images": []},
+            "dispatch": {},
+            "source": "flipkart_pdf",
+            "pdf_enriched": True, "pdf_enriched_at": now, "pdf_enriched_by": user["name"],
+            "created_at": now, "updated_at": now,
+        }
+        await db.amazon_orders.insert_one(_pii_seal(doc))
+        created.append(doc["am_order_number"])
+    await _sec_log("flipkart_pdf_imported", user=user.get("username") or user["name"], count=len(created))
+    if created:
+        await _amazon_mark_repeats()
+    return {"created": created, "already": already}
 
 
 async def get_next_am_number():
@@ -7806,6 +7893,14 @@ async def dispatch_amazon_order(order_id: str, data: dict = {}, user=Depends(get
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
 
+    if order.get("ship_type") == "flipkart":
+        # No Flipkart API here: dispatched by hand when Ekart collects it. The AWB is on the label.
+        awb = (data.get("lr_number") or "").strip() or order.get("flipkart_awb") or ""
+        dispatch = {"dispatched_at": datetime.now(timezone.utc).isoformat(), "dispatched_by": user["username"],
+                    "lr_number": awb, "lr_no": awb, "courier_name": order.get("courier_name") or "Ekart"}
+        await db.amazon_orders.update_one({"id": order_id}, {"$set": {
+            "status": "dispatched", "dispatch": dispatch, "updated_at": datetime.now(timezone.utc).isoformat()}})
+        return {"status": "dispatched"}
     if order.get("ship_type") != "self_ship":
         raise HTTPException(status_code=400, detail="Easy Ship orders are dispatched automatically when Amazon's courier scans the pickup - nothing to do by hand")
     dispatch = {
@@ -7839,12 +7934,15 @@ async def bulk_dispatch_amazon(data: dict, user=Depends(get_current_user)):
     for oid in order_ids:
         order = await db.amazon_orders.find_one({"id": oid}, {"_id": 0})
         # Easy Ship leaves only when Amazon's courier scans it; never by hand.
-        if not order or order.get("status") == "dispatched" or order.get("ship_type") != "self_ship":
+        if not order or order.get("status") == "dispatched" or order.get("ship_type") not in ("self_ship", "flipkart"):
             continue
         dispatch_data = {
             "dispatched_at": datetime.now(timezone.utc).isoformat(),
             "dispatched_by": user["username"],
         }
+        if order.get("ship_type") == "flipkart":
+            awb = order.get("flipkart_awb") or ""
+            dispatch_data.update(lr_number=awb, lr_no=awb, courier_name=order.get("courier_name") or "Ekart")
         await db.amazon_orders.update_one(
             {"id": oid},
             {"$set": {"status": "dispatched", "dispatch": dispatch_data, "updated_at": datetime.now(timezone.utc).isoformat()}}

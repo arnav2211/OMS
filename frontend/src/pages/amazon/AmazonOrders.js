@@ -25,6 +25,9 @@ const shipByUrgency = (o) => {
 const shipByLabel = (o) => o?.latest_ship_date
   ? new Date(o.latest_ship_date).toLocaleDateString("en-IN", { day: "2-digit", month: "short" }) : "";
 
+// Flipkart: the label's "HBD" (hand over to Ekart by) date drives the same red highlight.
+const handoverUrgency = (o) => o?.handover_by ? shipByUrgency({ ...o, latest_ship_date: o.handover_by }) : "";
+
 const STATUS_BADGE = {
   new: "bg-blue-100 text-blue-800 border-blue-200",
   packaging: "bg-yellow-100 text-yellow-800 border-yellow-200",
@@ -83,7 +86,7 @@ export default function AmazonOrders() {
     if (!files.length || pdfBusy) return;
     setPdfBusy(true);
     let updated = 0;
-    const notSynced = [], mismatch = [];
+    const notSynced = [], mismatch = [], fkCreated = [], fkAlready = [];
     try {
       for (const f of files) {
         const fd = new FormData();
@@ -93,11 +96,14 @@ export default function AmazonOrders() {
           updated += r.data.updated.length;
           notSynced.push(...r.data.not_synced);
           mismatch.push(...r.data.pin_mismatch);
+          if (r.data.marketplace === "flipkart") { fkCreated.push(...(r.data.created || [])); fkAlready.push(...(r.data.already || [])); }
         } catch (err) {
           toast.error(`${f.name}: ${err.response?.data?.detail || "upload failed"}`);
         }
       }
       if (updated) toast.success(`Buyer details added to ${updated} order${updated === 1 ? "" : "s"}`);
+      if (fkCreated.length) toast.success(`Flipkart: ${fkCreated.length} new order${fkCreated.length === 1 ? "" : "s"} added (${fkCreated.join(", ")})`, { duration: 8000 });
+      if (fkAlready.length) toast.info(`Flipkart: ${fkAlready.length} already in the list (${fkAlready.join(", ")})`);
       if (notSynced.length) toast.warning(`${notSynced.length} order(s) in the PDF are not synced yet - press Sync from Amazon, then upload again: ${notSynced.slice(0, 5).join(", ")}${notSynced.length > 5 ? "..." : ""}`, { duration: 10000 });
       if (mismatch.length) toast.error(`PIN code did not match, skipped: ${mismatch.join("; ")}`, { duration: 15000 });
       loadOrders();
@@ -150,10 +156,11 @@ export default function AmazonOrders() {
     if (pickupView && !PICKUP_VIEWS[pickupView].some(x => x.id === o.id)) return false;
     if (statusFilter !== "all" && o.status !== statusFilter) return false;
     if (shipTypeFilter === "repeat") { if (!o.repeat_customer) return false; }
+    else if (shipTypeFilter === "amazon") { if (o.marketplace === "flipkart") return false; }
     else if (shipTypeFilter !== "all" && o.ship_type !== shipTypeFilter) return false;
     if (search) {
       const q = search.toLowerCase();
-      return o.am_order_number?.toLowerCase().includes(q) || o.amazon_order_id?.toLowerCase().includes(q) || o.customer_name?.toLowerCase().includes(q) || (o.address_public || "").toLowerCase().includes(q);
+      return o.am_order_number?.toLowerCase().includes(q) || o.amazon_order_id?.toLowerCase().includes(q) || (o.flipkart_awb || "").toLowerCase().includes(q) || o.customer_name?.toLowerCase().includes(q) || (o.address_public || "").toLowerCase().includes(q);
     }
     return true;
   });
@@ -163,12 +170,12 @@ export default function AmazonOrders() {
       {dragOver && (
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-primary/10 border-4 border-dashed border-primary" data-testid="amazon-pdf-dropzone">
           <div className="rounded-lg bg-background px-6 py-4 shadow-lg text-lg font-semibold flex items-center gap-2">
-            <Upload className="w-5 h-5" /> Drop Amazon invoice / packing slip PDFs to add buyer details
+            <Upload className="w-5 h-5" /> Drop Amazon or Flipkart PDFs (detected automatically)
           </div>
         </div>
       )}
       <div className="flex items-center justify-between flex-wrap gap-2">
-        <h1 className="text-xl font-bold">Amazon Orders</h1>
+        <h1 className="text-xl font-bold">Amazon &amp; Flipkart Orders</h1>
         <div className="flex items-center gap-2 flex-wrap">
           {sp?.configured && (
             <span className="text-xs text-muted-foreground">
@@ -179,8 +186,8 @@ export default function AmazonOrders() {
           )}
           {canUploadPdf && (
             <label className={`inline-flex items-center h-9 px-3 rounded-md border text-sm font-medium cursor-pointer hover:bg-accent ${pdfBusy ? "opacity-60 pointer-events-none" : ""}`}
-              title="Upload or drag-and-drop Amazon packing slips / tax invoices (PDF) anywhere on this page to add buyer name, address and phone" data-testid="amazon-pdf-upload">
-              <Upload className="w-4 h-4 mr-2" /> {pdfBusy ? "Reading PDF..." : "Upload buyer PDF"}
+              title="Upload or drag-and-drop PDFs anywhere on this page. Amazon packing slip / tax invoice: adds buyer name, address and phone. Flipkart label + invoice: adds the orders (FK-xxxx). Detected automatically." data-testid="amazon-pdf-upload">
+              <Upload className="w-4 h-4 mr-2" /> {pdfBusy ? "Reading PDF..." : "Upload Amazon / Flipkart PDF"}
               <input type="file" accept="application/pdf" multiple className="hidden" onChange={uploadBuyerPdf} />
             </label>
           )}
@@ -236,6 +243,8 @@ export default function AmazonOrders() {
           <SelectTrigger className="w-40 h-9" data-testid="amazon-ship-filter"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">All Types</SelectItem>
+            <SelectItem value="amazon">Amazon only</SelectItem>
+            <SelectItem value="flipkart">Flipkart only</SelectItem>
             <SelectItem value="easy_ship">Easy Ship</SelectItem>
             <SelectItem value="self_ship">Self Ship</SelectItem>
             <SelectItem value="repeat">Repeat customers</SelectItem>
@@ -251,8 +260,8 @@ export default function AmazonOrders() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="text-xs uppercase whitespace-nowrap">AM Order</TableHead>
-                  <TableHead className="text-xs uppercase whitespace-nowrap">Amazon Order ID</TableHead>
+                  <TableHead className="text-xs uppercase whitespace-nowrap">Order</TableHead>
+                  <TableHead className="text-xs uppercase whitespace-nowrap">Marketplace Order ID</TableHead>
                   <TableHead className="text-xs uppercase whitespace-nowrap">Customer</TableHead>
                   <TableHead className="text-xs uppercase whitespace-nowrap">Amount</TableHead>
                   <TableHead className="text-xs uppercase whitespace-nowrap">Shipping</TableHead>
@@ -264,9 +273,10 @@ export default function AmazonOrders() {
                 {loading && <TableRow><TableCell colSpan={7} className="text-center py-8 text-muted-foreground">Loading...</TableCell></TableRow>}
                 {!loading && filtered.length === 0 && <TableRow><TableCell colSpan={7} className="text-center py-8 text-muted-foreground">No orders found</TableCell></TableRow>}
                 {filtered.map(o => (
-                  <TableRow key={o.id} className={`cursor-pointer hover:bg-accent/50 ${shipByUrgency(o) ? "bg-red-50 dark:bg-red-950/30" : ""}`} data-testid={`am-row-${o.id}`}>
+                  <TableRow key={o.id} className={`cursor-pointer hover:bg-accent/50 ${shipByUrgency(o) || handoverUrgency(o) ? "bg-red-50 dark:bg-red-950/30" : ""}`} data-testid={`am-row-${o.id}`}>
                     <TableCell>
                       <Link to={`/amazon-orders/${o.id}`} className="font-mono text-sm text-primary hover:underline font-medium" data-testid={`am-link-${o.id}`}>{o.am_order_number}</Link>
+                      <div><Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${o.marketplace === "flipkart" ? "border-blue-400 text-blue-700 bg-yellow-50" : "border-orange-400 text-orange-700"}`}>{o.marketplace === "flipkart" ? "Flipkart" : "Amazon"}</Badge></div>
                     </TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">
                       {o.amazon_order_id}
@@ -279,6 +289,17 @@ export default function AmazonOrders() {
                             </span>
                           )}
                           {o.is_cod && <Badge variant="outline" className="text-[10px]">COD</Badge>}
+                        </div>
+                      )}
+                      {o.marketplace === "flipkart" && (
+                        <div className="font-sans mt-0.5 flex gap-1 flex-wrap items-center">
+                          {o.flipkart_awb && <span className="text-[10px]">AWB {o.flipkart_awb}</span>}
+                          {!["dispatched", "cancelled"].includes(o.status) && o.handover_by && (
+                            <span className={`text-[10px] ${handoverUrgency(o) ? "text-red-600 font-semibold" : ""}`}>
+                              {handoverUrgency(o) === "overdue" ? "HANDOVER MISSED " : handoverUrgency(o) === "today" ? "HAND OVER TODAY " : "hand over by "}{shipByLabel({ latest_ship_date: o.handover_by })}
+                            </span>
+                          )}
+                          <Badge variant="outline" className="text-[10px]">{o.is_cod ? "COD" : "Prepaid"}</Badge>
                         </div>
                       )}
                     </TableCell>
@@ -318,7 +339,7 @@ export default function AmazonOrders() {
           <DialogHeader><DialogTitle>Delete Order</DialogTitle></DialogHeader>
           <div className="space-y-2">
             <p className="text-sm">Are you sure you want to delete <span className="font-mono font-bold">{deleteConfirm?.am_order_number}</span>?</p>
-            <p className="text-sm text-muted-foreground">Amazon Order: {deleteConfirm?.amazon_order_id}</p>
+            <p className="text-sm text-muted-foreground">{deleteConfirm?.marketplace === "flipkart" ? "Flipkart" : "Amazon"} Order: {deleteConfirm?.amazon_order_id}</p>
             <p className="text-sm text-muted-foreground">Customer: {deleteConfirm?.customer_name}</p>
             <p className="text-sm text-destructive font-medium">This action cannot be undone.</p>
           </div>
