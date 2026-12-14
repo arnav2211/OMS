@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Copy, Download, Eye, FileText, FlaskConical, Lock, Pencil, Plus, Search, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { crm as api, errMsg } from "@/lib/crmDocs";
-import { openDoc, KIND_ORDER, KIND_COLORS } from "@/lib/crmDocs";
+import { openDoc, KIND_ORDER, KIND_COLORS, thisMonth, monthLabel } from "@/lib/crmDocs";
 import CoaMaker from "@/components/CoaMaker";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -26,6 +26,7 @@ export default function ProductDocuments() {
   const [maker, setMaker] = useState(null);       // {existing?, duplicateOf?}
   const [upload, setUpload] = useState(false);
   const [newOil, setNewOil] = useState(false);
+  const [coaMonth, setCoaMonth] = useState("");   // empty = today's dates; 'YYYY-MM' = COA for an old order
 
   const loadProducts = useCallback(async (query) => {
     try {
@@ -123,6 +124,17 @@ export default function ProductDocuments() {
                   </div>
                 )}
               </div>
+              {docs.some((d) => d.source === "coa") && (
+                <div className={`mb-4 border rounded-lg px-3 py-2 flex flex-wrap items-center gap-2 text-xs ${coaMonth ? "border-amber-500 bg-amber-50 dark:bg-amber-900/20" : "bg-muted/40"}`} data-testid="coa-month-bar">
+                  <span className="font-bold uppercase tracking-widest text-[10px] text-muted-foreground">COA date</span>
+                  <input type="month" value={coaMonth} max={thisMonth()} onChange={(e) => setCoaMonth(e.target.value)}
+                    className="border rounded-md bg-background px-2 py-1 text-sm outline-none focus:border-primary" data-testid="coa-month" />
+                  {coaMonth
+                    ? <><span className="text-amber-700 dark:text-amber-300 font-bold">View / Download now give COAs dated {monthLabel(coaMonth)} (with that month's batch no.)</span>
+                        <button onClick={() => setCoaMonth("")} className="underline text-muted-foreground">back to current</button></>
+                    : <span className="text-muted-foreground">Current month. Pick an old month to give a COA for a customer's old order.</span>}
+                </div>
+              )}
               {!grouped.length && <div className="text-sm text-muted-foreground border border-dashed rounded-lg p-6 text-center">No documents for this oil yet.</div>}
               {grouped.map(([k, list]) => (
                 <div key={k} className="mb-5">
@@ -144,8 +156,8 @@ export default function ProductDocuments() {
                           </div>
                         </div>
                         <div className="flex gap-1">
-                          <button onClick={() => openDoc(d.id).catch((e) => toast.error(errMsg(e, "Could not open")))} className={iconBtn} title="View"><Eye size={16} /></button>
-                          <button onClick={() => openDoc(d.id, { download: true, name: `${d.title}.pdf` }).catch((e) => toast.error(errMsg(e, "Could not download")))} className={iconBtn} title="Download"><Download size={16} /></button>
+                          <button onClick={() => openDoc(d.id, { month: d.source === "coa" ? coaMonth : "" }).catch((e) => toast.error(errMsg(e, "Could not open")))} className={iconBtn} title="View"><Eye size={16} /></button>
+                          <button onClick={() => openDoc(d.id, { download: true, name: `${d.title}.pdf`, month: d.source === "coa" ? coaMonth : "" }).catch((e) => toast.error(errMsg(e, "Could not download")))} className={iconBtn} title="Download"><Download size={16} /></button>
                           {meta.can_edit && d.source === "coa" && (
                             <>
                               <button onClick={() => setMaker({ existing: d })} className={iconBtn} title="Edit"><Pencil size={16} /></button>
