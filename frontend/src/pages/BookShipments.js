@@ -228,6 +228,7 @@ export default function BookShipments() {
         res = await api.post(`/${COURIERS[confirm.courier].api}/book`, { order_id: o.id, courier_id: choice.courier_id,
                                                    payment_mode: payMode, declared_value: dv, insure });
         toast.success(`Booked on ${res.data.shipment?.courier_name}. AWB: ${res.data.shipment?.awb || "—"}`, { duration: 8000 });
+        if (res.data.note) toast.warning(res.data.note, { duration: 15000 });
       }
       closeConfirm();
       load();

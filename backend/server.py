@@ -11350,6 +11350,11 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
             ok, data, msg = await _sm_call("POST", "/assign-courier", json={"order_id": sm_oid, "courier_id": chosen["courier_id"]})
         if not ok:
             logging.warning(f"shipmozo assign {ref} ({sm_oid}): {msg}")
+            if chosen["name"].lower().startswith("amazon") and _amazon_configured():
+                # Shipmozo's Amazon ATS breaks on their side ("token generation failed", Dec 2026, again and
+                # again). It is the same Amazon ATS courier as our own Amazon Shipping account, so book it
+                # there instead - same courier, no manual step (CS-2400, 14 Dec 2026).
+                return await _sm_amazon_fallback(order, req, user, ref, sm_oid, chosen, msg)
             if re.search(r"already exist|airwaybill", msg or "", re.I):
                 raise HTTPException(status_code=400, detail=(
                     f"{chosen['name']} is refusing bookings on Shipmozo right now ({msg}). No AWB or slip was created, "
@@ -11398,6 +11403,32 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
         "shipmozo_shipment": shipment, "courier_name": "Shipmozo", "updated_at": datetime.now(timezone.utc).isoformat()},
         "$unset": {"shipmozo_pushed": ""}})
     return {"ok": True, "shipment": shipment}
+
+
+async def _sm_amazon_fallback(order: dict, req, user, ref: str, sm_oid: str, chosen: dict, sm_msg: str) -> dict:
+    """Shipmozo refused its Amazon ATS service: drop the order we pushed to Shipmozo and buy
+    Amazon ATS on our own Amazon Shipping account. Raises with both reasons if Amazon refuses too."""
+    oid = order["id"]
+    cok, _d, cmsg = await _sm_call("POST", "/cancel-order", json={"order_id": sm_oid, "awb_number": ""})
+    if not cok:
+        logging.warning(f"shipmozo fallback {ref}: could not cancel pushed order {sm_oid}: {cmsg}")
+    await ship_orders.update_one({"id": oid}, {"$inc": {"shipmozo_failed_attempts": 1}, "$unset": {"shipmozo_pushed": ""}})
+    try:
+        res = await amazon_book_order(AmazonBookRequest(order_id=oid, payment_mode=req.payment_mode,
+                                                        declared_value=req.declared_value), user=user)
+    except HTTPException as e:
+        raise HTTPException(status_code=400, detail=(
+            f"Shipmozo could not book {chosen['name']} ({sm_msg}), and Amazon Shipping direct also refused: {e.detail}"))
+    shp = res.get("shipment") or {}
+    amt = shp.get("amount")
+    note = (f"Shipmozo's {chosen['name']} failed ({sm_msg}), so the same Amazon ATS courier was booked on our "
+            f"Amazon Shipping account" + (f" at \u20b9{round(float(amt) * 1.18, 2)} incl. GST" if amt else "") + ".")
+    await ship_orders.update_one({"id": oid}, {"$set": {"courier_name": "Amazon", "shipmozo_courier": None,
+                                                        "amazon_shipment.fallback_note": note}})
+    logging.warning(f"shipmozo fallback {ref}: {note} tracking {shp.get('tracking_id')}")
+    return {"ok": True, "fallback": "Amazon", "note": note,
+            "shipment": {**shp, "courier_name": f"Amazon ATS ({shp.get('service') or 'Amazon Shipping'})",
+                         "awb": shp.get("tracking_id")}}
 
 
 @api_router.post("/shipmozo/bulk-book")
@@ -14486,7 +14517,10 @@ async def amazon_book_order(req: AmazonBookRequest, user=Depends(get_current_use
         "booked_by": user["name"],
         "booked_at": datetime.now(timezone.utc).isoformat(),
     }
-    update = {"amazon_shipment": shipment, "updated_at": datetime.now(timezone.utc).isoformat()}
+    # the order now belongs to Amazon: otherwise it still lists under its old courier as "to book" (CS-2400)
+    update = {"amazon_shipment": shipment, "courier_name": "Amazon", "shipping_method": "courier",
+              "shiprocket_courier": None, "shipmozo_courier": None,
+              "updated_at": datetime.now(timezone.utc).isoformat()}
     if tracking_id:
         dispatch = order.get("dispatch") or {}
         dispatch["courier_name"] = "Amazon"
