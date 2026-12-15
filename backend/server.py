@@ -11806,6 +11806,8 @@ async def _xb_rates(pincode: str, weight_kg: float, cod_amount: float, value: fl
             total = round(float(x.get("total_charges") or 0), 2)
         except (TypeError, ValueError):
             continue
+        # XpressBees quotes before GST; add 18% so it compares with every other provider (all GST-inclusive)
+        total = round(total * 1.18, 2)
         if total <= 0 or str(x.get("id")) in XB_API_UNBOOKABLE:
             continue
         out.append({"courier_id": str(x.get("id")), "name": (x.get("name") or "XpressBees").strip(), "rate": total,
@@ -12290,7 +12292,7 @@ async def _compare_xpressbees(pincode: str, weight: float, cod: bool) -> list:
         if not rows:
             return [{"carrier": "XpressBees", "service": "", "serviceable": False, "note": "XpressBees does not serve this pincode"}]
         return [{"carrier": "XpressBees", "service": x["name"], "serviceable": True, "total": x["rate"],
-                 "gst_note": "as quoted by XpressBees", "eta": x.get("etd") or "", "pickup": "auto pickup",
+                 "gst_note": "incl. 18% GST", "eta": x.get("etd") or "", "pickup": "auto pickup",
                  "note": f"min {x['min_weight']} g" if x.get("min_weight") else ""} for x in rows[:6]]
     except HTTPException as e:
         return [{"carrier": "XpressBees", "service": "", "serviceable": None, "note": str(e.detail)[:100]}]
