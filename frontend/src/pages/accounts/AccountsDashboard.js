@@ -131,13 +131,23 @@ export default function AccountsDashboard() {
     try {
       const params = new URLSearchParams({ view_all: "true", page: String(payPage), page_size: "50" });
       // unpaid orders have nothing to check, so "All Payments" means full + partial
-      params.set("payment_status", payStatusFilter !== "all" ? payStatusFilter : "any_paid");
+      // the order's own Payment field (as the list showed it before 10 Dec), not amount_paid
+      params.set("payment_status", payStatusFilter !== "all" ? `field_${payStatusFilter}` : "any_paid");
       if (checkStatusFilter !== "all") params.set("check_status", checkStatusFilter);
       if (searchDebounced) params.set("search", searchDebounced);
-      if (payPeriod === "custom") {
-        if (payDateFrom) params.set("date_from", payDateFrom);
-        if (payDateTo) params.set("date_to", payDateTo);
-      } else if (payPeriod !== "all") params.set("period", payPeriod);
+      // Periods are worked out in the browser's own day (as before 10 Dec) and sent as exact times,
+      // so orders made after midnight IST are not dropped and "This Week" starts on Sunday again.
+      const now = new Date();
+      let from = null, to = null;
+      if (payPeriod === "today") from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      else if (payPeriod === "week") { from = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay()); }
+      else if (payPeriod === "month") from = new Date(now.getFullYear(), now.getMonth(), 1);
+      else if (payPeriod === "custom") {
+        if (payDateFrom) { const [y, m, d] = payDateFrom.split("-").map(Number); from = new Date(y, m - 1, d); }
+        if (payDateTo) { const [y, m, d] = payDateTo.split("-").map(Number); to = new Date(y, m - 1, d, 23, 59, 59, 999); }
+      }
+      if (from) params.set("date_from", from.toISOString());
+      if (to) params.set("date_to", to.toISOString());
       const res = await api.get(`/orders?${params}`);
       setAllOrders(res.data.orders || []);
       setPayTotal(res.data.total || 0);
@@ -200,9 +210,13 @@ export default function AccountsDashboard() {
   const updatePaymentCheck = async (orderId, status) => {
     setUpdating(p => ({ ...p, [orderId]: true }));
     try {
-      await api.put(`/orders/${orderId}/payment-check`, { payment_check_status: status });
+      const res = await api.put(`/orders/${orderId}/payment-check`, { payment_check_status: status });
       toast.success("Payment status updated");
-      setAllOrders(prev => prev.map(o => o.id === orderId ? { ...o, payment_check_status: status } : o));
+      // A row that no longer matches the Check filter leaves the list at once (as before 10 Dec).
+      const leaves = checkStatusFilter !== "all" && checkStatusFilter !== status;
+      setAllOrders(prev => leaves ? prev.filter(o => o.id !== orderId)
+        : prev.map(o => o.id === orderId ? { ...o, payment_check_status: status, payment_checked_by: res.data?.payment_checked_by ?? o.payment_checked_by } : o));
+      if (leaves) setPayTotal(t => Math.max(0, t - 1));
     } catch { toast.error("Failed to update"); }
     finally { setUpdating(p => ({ ...p, [orderId]: false })); }
   };

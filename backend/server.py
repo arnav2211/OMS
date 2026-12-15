@@ -1755,8 +1755,8 @@ async def list_orders(
         query["customer_id"] = customer_id
     if date_from:
         query.setdefault("created_at", {})["$gte"] = date_from
-    if date_to:
-        query.setdefault("created_at", {})["$lte"] = date_to + "T23:59:59"
+    if date_to:   # a plain date means the whole day; an exact time (Accounts sends one) is used as is
+        query.setdefault("created_at", {})["$lte"] = date_to if "T" in date_to else date_to + "T23:59:59"
 
     if gst_only:
         query["gst_applicable"] = True
@@ -1768,8 +1768,10 @@ async def list_orders(
         query["$expr"] = {"$and": [{"$gt": [{"$ifNull": ["$amount_paid", 0]}, 0]}, {"$lt": [{"$ifNull": ["$amount_paid", 0]}, "$grand_total"]}]}
     elif payment_status == "unpaid":
         query["$expr"] = {"$lte": [{"$ifNull": ["$amount_paid", 0]}, 0]}
-    elif payment_status == "any_paid":          # full or partial - the Accounts payment-check list
-        query["$expr"] = {"$gt": [{"$ifNull": ["$amount_paid", 0]}, 0]}
+    elif payment_status == "any_paid":          # the Accounts payment-check list: the order's Payment field is not unpaid
+        query["payment_status"] = {"$ne": "unpaid"}
+    elif payment_status in ("field_full", "field_partial"):   # Accounts filter on the order's own Payment field
+        query["payment_status"] = payment_status[len("field_"):]
 
     if invoice_status or payment_status == "any_paid":
         # An RTO resend re-ships an order that was already invoiced and paid;
@@ -5296,8 +5298,8 @@ async def sales_report(date_from: Optional[str] = None, date_to: Optional[str] =
     query = dict(NOT_RESEND)
     if date_from:
         query.setdefault("created_at", {})["$gte"] = date_from
-    if date_to:
-        query.setdefault("created_at", {})["$lte"] = date_to + "T23:59:59"
+    if date_to:   # a plain date means the whole day; an exact time (Accounts sends one) is used as is
+        query.setdefault("created_at", {})["$lte"] = date_to if "T" in date_to else date_to + "T23:59:59"
     orders = await db.orders.find(query, {"_id": 0}).to_list(5000)
     telecaller_stats = {}
     status_counts = {"new": 0, "packaging": 0, "packed": 0, "dispatched": 0, "cancelled": 0}
@@ -5923,8 +5925,8 @@ async def item_sales_report(date_from: Optional[str] = None, date_to: Optional[s
     query = {"status": {"$ne": "cancelled"}, **NOT_RESEND}
     if date_from:
         query.setdefault("created_at", {})["$gte"] = date_from
-    if date_to:
-        query.setdefault("created_at", {})["$lte"] = date_to + "T23:59:59"
+    if date_to:   # a plain date means the whole day; an exact time (Accounts sends one) is used as is
+        query.setdefault("created_at", {})["$lte"] = date_to if "T" in date_to else date_to + "T23:59:59"
     orders = await db.orders.find(query, {"_id": 0}).to_list(5000)
     item_stats = {}
     for order in orders:
