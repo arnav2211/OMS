@@ -15015,25 +15015,28 @@ async def _pickup_watch_tick(force: bool = False, alerts: bool = True) -> dict:
                 await db.pickup_alerts.update_one({"key": key}, {"$set": {"key": key, "at": now.isoformat(),
                                                   "orders": [a["am_order_number"] for a in last]}}, upsert=True)
                 sent.append(key)
-    # Daily 7 pm heartbeat when nothing is pending today, so silence never looks like a broken bot
+    # Confirmations when nothing is pending, so silence never looks like a broken bot
     # (user, 15 Dec 2026: "not working, last message on 20 Nov" - there was simply nothing to alert).
-    if alerts and (hour == PICKUP_ALERT_HOURS_DUE[0] or force) and not due:
-        key = f"daily|{day}"
-        if force or await db.pickup_alerts.find_one({"key": key}) is None:
-            today_n, picked = 0, 0
-            async for a in db.amazon_orders.find({"ship_type": "easy_ship", "status": {"$ne": "cancelled"},
-                                                  "latest_ship_date": {"$gte": (now - timedelta(days=2)).strftime("%Y-%m-%d")}},
-                                                 {"_id": 0, "latest_ship_date": 1, "easy_ship_status": 1}):
-                if _ist_day(a.get("latest_ship_date")) == now.date():
-                    today_n += 1
-                    picked += a.get("easy_ship_status") not in ("PendingPickUp", "PendingSchedule", "")
-            text = (f"✅ <b>Pickup check {now.strftime('%d %b')}</b> - all {picked} Easy Ship parcel(s) due today are picked up on Amazon."
-                    if today_n else f"✅ <b>Pickup check {now.strftime('%d %b')}</b> - no Easy Ship parcel was due today.")
-            if last:
-                text += f"\n(Older parcels still pending are listed in the other alert.)"
-            if await _telegram_send(text):
-                await db.pickup_alerts.update_one({"key": key}, {"$set": {"key": key, "at": now.isoformat()}}, upsert=True)
-                sent.append(key)
+    # (user, 15 Dec 2026): say so the moment every parcel due today is picked up, and once more at 7 pm.
+    if not due and not last:
+        today_n = 0
+        async for a in db.amazon_orders.find({"ship_type": "easy_ship", "status": {"$ne": "cancelled"},
+                                              "latest_ship_date": {"$gte": (now - timedelta(days=2)).strftime("%Y-%m-%d")}},
+                                             {"_id": 0, "latest_ship_date": 1}):
+            today_n += _ist_day(a.get("latest_ship_date")) == now.date()
+        msgs = []
+        if today_n and hour >= 9:          # the moment the last one of the day is picked up
+            msgs.append((f"allpicked|{day}", f"✅ <b>All picked up - {now.strftime('%d %b')}</b>\n"
+                         f"All {today_n} Easy Ship parcel(s) due today are picked up on Amazon. Nothing remaining."))
+        if alerts and (hour == PICKUP_ALERT_HOURS_DUE[0] or force):      # 7 pm double confirmation
+            msgs.append((f"daily|{day}", (f"✅ <b>7 pm check - {now.strftime('%d %b')}</b>\nConfirmed: all {today_n} Easy Ship parcel(s) "
+                                          "due today are picked up on Amazon.") if today_n else
+                                         f"✅ <b>7 pm check - {now.strftime('%d %b')}</b>\nNo Easy Ship parcel was due today."))
+        for key, text in msgs:
+            if (force and key.startswith("daily")) or await db.pickup_alerts.find_one({"key": key}) is None:
+                if await _telegram_send(text):
+                    await db.pickup_alerts.update_one({"key": key}, {"$set": {"key": key, "at": now.isoformat()}}, upsert=True)
+                    sent.append(key)
     # orders we warned about that Amazon has since picked up (or cancelled): say so once
     warned = set()
     async for r in db.pickup_alerts.find({"at": {"$gte": (now - timedelta(days=3)).isoformat()}, "orders": {"$exists": True}},
