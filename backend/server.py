@@ -777,7 +777,9 @@ MEDIA_READ_PREFIXES = ("/api/orders", "/api/amazon/orders", "/api/amazon/sp/stat
                        "/api/courier-options", "/api/dtdc/track/", "/api/courier-expenses")
 MEDIA_WRITE_RE = re.compile(r"^/api/(orders/[^/]+/dispatch|upload|scan-barcode|slip-orientation|uploads/rotate"
                             r"|courier-expenses/personal(/[^/]+)?|courier-expenses/fuel-surcharges|orders/[^/]+/flags"
-                            r"|amazon/upload-pdf|amazon/sp/sync)$")
+                            r"|amazon/upload-pdf|amazon/sp/sync"
+                            # Flipkart dispatch + self-ship courier choice (the routes check the order type)
+                            r"|amazon/orders/[^/]+/(dispatch|courier))$")
 # Booking shipments + comparing couriers (Book Shipments / Compare Couriers pages).
 MEDIA_SHIP_RE = re.compile(r"^/api/((dtdc|amazon|shiprocket|shipmozo|xpressbees|delhivery|delhivery-b2b)/"
                            r"(check/[^/]+|bookable|preview|quote|book|bulk-book|cancel|bulk-cancel|dispatch"
