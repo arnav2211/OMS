@@ -7801,7 +7801,7 @@ async def set_amazon_item_formulation(order_id: str, req: AmazonItemFormulationR
 
 @api_router.get("/amazon/orders")
 async def list_amazon_orders(user=Depends(get_current_user)):
-    if user["role"] not in ["admin", "packaging", "dispatch", "media"]:
+    if user["role"] not in ["admin", "packaging", "dispatch", "media", "accounts"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     orders = [_pii_open(o) for o in await db.amazon_orders.find({}, {"_id": 0}).sort("created_at", -1).to_list(5000)]
     if user["role"] not in PII_ROLES:
@@ -7815,7 +7815,7 @@ async def list_amazon_orders(user=Depends(get_current_user)):
 
 @api_router.get("/amazon/orders/{order_id}")
 async def get_amazon_order(order_id: str, user=Depends(get_current_user)):
-    if user["role"] not in ["admin", "packaging", "dispatch", "media"]:
+    if user["role"] not in ["admin", "packaging", "dispatch", "media", "accounts"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     order = await db.amazon_orders.find_one({"id": order_id}, {"_id": 0})
     if not order:
@@ -7889,11 +7889,14 @@ async def mark_amazon_packed(order_id: str, user=Depends(get_current_user)):
 
 @api_router.put("/amazon/orders/{order_id}/dispatch")
 async def dispatch_amazon_order(order_id: str, data: dict = {}, user=Depends(get_current_user)):
-    if user["role"] not in ["admin", "dispatch", "packaging"]:
+    if user["role"] not in ["admin", "dispatch", "packaging", "media", "accounts"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     order = await db.amazon_orders.find_one({"id": order_id}, {"_id": 0})
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    # Media and accounts dispatch Flipkart orders only (by hand, AWB from the label).
+    if user["role"] in ("media", "accounts") and order.get("ship_type") != "flipkart":
+        raise HTTPException(status_code=403, detail="Only Flipkart orders can be dispatched from this login")
 
     if order.get("ship_type") == "flipkart":
         # No Flipkart API here: dispatched by hand when Ekart collects it. The AWB is on the label.
@@ -7955,7 +7958,7 @@ async def bulk_dispatch_amazon(data: dict, user=Depends(get_current_user)):
 
 @api_router.put("/amazon/orders/{order_id}/courier")
 async def update_amazon_courier(order_id: str, data: dict, user=Depends(get_current_user)):
-    if user["role"] not in ["admin", "packaging", "dispatch"]:
+    if user["role"] not in ["admin", "packaging", "dispatch", "media", "accounts"]:
         raise HTTPException(status_code=403, detail="Not authorized")
     order = await db.amazon_orders.find_one({"id": order_id}, {"_id": 0})
     if not order:

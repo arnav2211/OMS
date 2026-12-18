@@ -48,13 +48,16 @@ export default function AmazonOrderDetail() {
   const [srPick, setSrPick] = useState(null);
 
   const COURIERS = COURIER_DROPDOWN;
-  const canEditCourier = ["admin", "packaging", "dispatch"].includes(user?.role) && order?.status !== "dispatched" && order?.ship_type === "self_ship";
+  const canEditCourier = ["admin", "packaging", "dispatch", "media", "accounts"].includes(user?.role) && order?.status !== "dispatched" && order?.ship_type === "self_ship";
 
   const canEditPackaging = isAdmin || (isPacking && order?.status !== "dispatched");
   // Easy Ship is dispatched by Amazon's pickup scan; only self-ship is dispatched by hand.
   // Flipkart has no API here, so it is dispatched by hand (AWB comes from the label).
   const isFlipkart = order?.marketplace === "flipkart";
-  const canDispatch = ["admin", "packaging", "dispatch"].includes(user?.role) && order?.status === "packed" && ["self_ship", "flipkart"].includes(order?.ship_type);
+  // Media and accounts may dispatch Flipkart orders by hand (AWB is on the label), not self-ship.
+  const canDispatch = order?.status === "packed" && (
+    (["admin", "packaging", "dispatch"].includes(user?.role) && ["self_ship", "flipkart"].includes(order?.ship_type)) ||
+    (["media", "accounts"].includes(user?.role) && order?.ship_type === "flipkart"));
   const isDispatched = order?.status === "dispatched";
 
   useEffect(() => { loadOrder(); loadStaff(); }, [id]);

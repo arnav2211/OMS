@@ -100,6 +100,7 @@ const NAV_ITEMS = {
     { label: "Customers", icon: Users, path: "/customers" },
     { label: "My Leave", icon: CalendarDays, path: "/my-leave" },
     { label: "Packing Live", icon: Activity, path: "/packing-live" },
+    { label: "Amazon & Flipkart", icon: ShoppingBag, path: "/amazon-orders" },
     { label: "Compare Couriers", icon: Layers, path: "/compare-rates" },
     { label: "Book Shipments", icon: Rocket, path: "/book-shipments" },
     { label: "Courier Expenses", icon: IndianRupee, path: "/courier-expenses" },
