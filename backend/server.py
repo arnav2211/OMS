@@ -112,10 +112,10 @@ def _pii_open(doc: dict) -> dict:
     return doc
 
 
-# Need-to-know: only these roles ever see a buyer's name, street or phone.
-# Packing sees the buyer's name (owner's request, 2026-12-18) but never the street or phone.
-PII_ROLES = ("admin", "dispatch", "media")
-PII_NAME_ROLES = ("packaging",)
+# Roles that see a buyer's name, street and phone. Packing and accounts added on the owner's
+# request (2026-12-18): Amazon's data policy only binds SP-API approval, which we don't have.
+PII_ROLES = ("admin", "dispatch", "media", "packaging", "accounts")
+PII_NAME_ROLES = ()
 PII_BULK_VIEWS_PER_HOUR = 30
 
 
