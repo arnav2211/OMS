@@ -550,18 +550,31 @@ export default function OrderDetail() {
 
   return (
     <div className="max-w-5xl mx-auto space-y-4 sm:space-y-6 px-1 sm:px-0" data-testid="order-detail-page">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <Button variant="ghost" size="icon" onClick={() => navigate(-1)}><ArrowLeft className="w-5 h-5" /></Button>
-          <div>
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight">{order.order_number}</h1>
-            <Badge className={`${STATUS_COLORS[order.status] || "bg-gray-100"} text-xs mt-1`} data-testid="order-status-badge">{order.status}</Badge>
+      {/* Header: order number and status on one line, then the actions on their own row that
+          wraps, so no button is ever off-screen (laptop or phone). Most-used actions come first. */}
+      <div className="space-y-3" data-testid="order-header">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <Button variant="ghost" size="icon" className="shrink-0" onClick={() => navigate(-1)}><ArrowLeft className="w-5 h-5" /></Button>
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight whitespace-nowrap">{order.order_number}</h1>
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <Badge className={`${STATUS_COLORS[order.status] || "bg-gray-100"} text-xs`} data-testid="order-status-badge">{order.status}</Badge>
+            {order.formulation_locked && <Badge variant="outline" className="text-amber-600 border-amber-300 text-xs whitespace-nowrap"><Lock className="w-3 h-3 mr-1" />Formulation Locked</Badge>}
           </div>
         </div>
-        <div className="flex gap-2">
-          <StickerUrgentToggle source="oms" order={order} />
+        <div className="flex flex-wrap items-center gap-2 [&_button]:h-8 [&_button]:px-2.5 sm:[&_button]:px-3 [&_button]:text-xs sm:[&_button]:text-sm" data-testid="order-actions">
+          {["admin", "packaging"].includes(user?.role) && ["new", "packaging"].includes(order.status) && (
+            <Button variant="default" size="sm" onClick={markPacked} disabled={statusUpdating} data-testid="mark-packed-btn"><Package className="w-4 h-4 mr-1" /> Mark Packed</Button>
+          )}
+          {["admin", "packaging"].includes(user?.role) && order.status === "packed" && (
+            <Button variant="outline" size="sm" onClick={undoPacked} disabled={statusUpdating} data-testid="undo-packed-btn">Undo Packed</Button>
+          )}
+          {isAdmin && (
+            <Button variant="outline" size="sm" onClick={openEdit} data-testid="edit-order-btn"><Edit className="w-4 h-4 mr-1" /> Edit</Button>
+          )}
+          {!isAdmin && !isMedia && (canEditOrder || canEditPackaging || canEditDispatch) && !isDispatched && (
+            <Button variant="outline" size="sm" onClick={openEdit} data-testid="edit-order-btn"><Edit className="w-4 h-4 mr-1" /> Edit</Button>
+          )}
           <Button variant="outline" size="sm" onClick={handlePrint} data-testid="print-order-btn"><Printer className="w-4 h-4 mr-1" /> Print</Button>
-          {order.formulation_locked && <Badge variant="outline" className="text-amber-600 border-amber-300 text-xs"><Lock className="w-3 h-3 mr-1" />Formulation Locked</Badge>}
           {canSharePI && (
             <Button variant="outline" size="sm" onClick={() => setShowMakePiDialog(true)} data-testid="make-pi-btn">
               <FileText className="w-4 h-4 mr-1" /> Make PI/Quotation
@@ -579,20 +592,9 @@ export default function OrderDetail() {
           {["admin", "telecaller", "packaging", "accounts", "dispatch"].includes(user?.role) && order.customer_id && (
             <ItemHistoryButton customerId={order.customer_id} excludeId={order.id} customerName={order.customer_name} label="Past items" />
           )}
-          {isAdmin && (
-            <Button variant="outline" size="sm" onClick={openEdit} data-testid="edit-order-btn"><Edit className="w-4 h-4 mr-1" /> Edit</Button>
-          )}
-          {!isAdmin && !isMedia && (canEditOrder || canEditPackaging || canEditDispatch) && !isDispatched && (
-            <Button variant="outline" size="sm" onClick={openEdit} data-testid="edit-order-btn"><Edit className="w-4 h-4 mr-1" /> Edit</Button>
-          )}
           {canEditFormulation && <Button variant="outline" size="sm" onClick={openFormulation} data-testid="formulation-btn"><FileText className="w-4 h-4 mr-1" /> Formulation</Button>}
           {canEditFormulation && <Button variant="outline" size="sm" onClick={loadFormulationHistory} data-testid="formulation-history-btn"><History className="w-4 h-4 mr-1" /> History</Button>}
-          {["admin", "packaging"].includes(user?.role) && ["new", "packaging"].includes(order.status) && (
-            <Button variant="default" size="sm" onClick={markPacked} disabled={statusUpdating} data-testid="mark-packed-btn"><Package className="w-4 h-4 mr-1" /> Mark Packed</Button>
-          )}
-          {["admin", "packaging"].includes(user?.role) && order.status === "packed" && (
-            <Button variant="outline" size="sm" onClick={undoPacked} disabled={statusUpdating} data-testid="undo-packed-btn">Undo Packed</Button>
-          )}
+          <StickerUrgentToggle source="oms" order={order} />
           {user?.role === "admin" && <Button variant="destructive" size="sm" onClick={() => setShowDeleteConfirm(true)} data-testid="delete-order-btn"><Trash2 className="w-4 h-4 mr-1" /> Delete</Button>}
           {user?.role === "telecaller" && canEditOrder && !isDispatched && <Button variant="destructive" size="sm" onClick={() => setShowDeleteConfirm(true)} data-testid="delete-order-btn"><Trash2 className="w-4 h-4 mr-1" /> Delete</Button>}
         </div>
