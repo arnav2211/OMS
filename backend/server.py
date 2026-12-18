@@ -113,14 +113,16 @@ def _pii_open(doc: dict) -> dict:
 
 
 # Need-to-know: only these roles ever see a buyer's name, street or phone.
-# Packing works from the item list and the city; it never needs the person.
+# Packing sees the buyer's name (owner's request, 2026-12-18) but never the street or phone.
 PII_ROLES = ("admin", "dispatch", "media")
+PII_NAME_ROLES = ("packaging",)
 PII_BULK_VIEWS_PER_HOUR = 30
 
 
-def _pii_mask(doc: dict) -> dict:
+def _pii_mask(doc: dict, keep_name: bool = False) -> dict:
     if doc.get("has_buyer_pii") and not doc.get("pii_purged_at"):
-        doc["customer_name"] = "Amazon customer"
+        if not keep_name:
+            doc["customer_name"] = "Amazon customer"
         doc["address"] = doc.get("address_public") or ""
         doc["phone"] = ""
     return doc
@@ -7805,7 +7807,7 @@ async def list_amazon_orders(user=Depends(get_current_user)):
         raise HTTPException(status_code=403, detail="Not authorized")
     orders = [_pii_open(o) for o in await db.amazon_orders.find({}, {"_id": 0}).sort("created_at", -1).to_list(5000)]
     if user["role"] not in PII_ROLES:
-        orders = [_pii_mask(o) for o in orders]
+        orders = [_pii_mask(o, keep_name=user["role"] in PII_NAME_ROLES) for o in orders]
     else:
         with_pii = sum(1 for o in orders if o.get("has_buyer_pii") and not o.get("pii_purged_at"))
         if with_pii:
@@ -7823,7 +7825,7 @@ async def get_amazon_order(order_id: str, user=Depends(get_current_user)):
     _pii_open(order)
     order.pop("ship_to", None)          # served, access-checked, by /amazon/orders/{id}/ship-to
     if user["role"] not in PII_ROLES:
-        _pii_mask(order)
+        _pii_mask(order, keep_name=user["role"] in PII_NAME_ROLES)
     elif order.get("has_buyer_pii") and not order.get("pii_purged_at"):
         await _pii_view_logged(user, order.get("am_order_number"))
     return (await _amazon_apply_formulations([order], user))[0]

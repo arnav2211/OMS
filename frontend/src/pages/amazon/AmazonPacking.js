@@ -128,17 +128,24 @@ export default function AmazonPacking() {
                   <TableRow key={order.id} className={shipByUrgency(order) ? "bg-red-50 dark:bg-red-950/30" : ""} data-testid={`am-pkg-row-${order.id}`}>
                     <TableCell>
                       <Link to={`/amazon-orders/${order.id}`} className="font-mono text-sm text-primary hover:underline font-medium">{order.am_order_number}</Link>
+                      {(order.amazon_order_id || order.flipkart_order_id) && (
+                        <div className="font-mono text-[11px] text-muted-foreground" data-testid={`am-pkg-mkt-${order.id}`}>{order.amazon_order_id || order.flipkart_order_id}</div>
+                      )}
                       {shipByLabel(order) && !["dispatched", "cancelled"].includes(order.status) && (
                         <div className={`text-[11px] ${shipByUrgency(order) ? "text-red-600 font-semibold" : "text-muted-foreground"}`}>
                           {shipByUrgency(order) === "overdue" ? "SHIP-BY MISSED " : shipByUrgency(order) === "today" ? "SHIP TODAY " : "ship by "}{shipByLabel(order)}
                         </div>
                       )}
                     </TableCell>
-                    <TableCell className="text-sm">{order.customer_name}</TableCell>
+                    <TableCell className="text-sm">{order.customer_name}
+                      {order.address_public && <div className="text-xs text-muted-foreground" data-testid={`am-pkg-city-${order.id}`}>{order.address_public}</div>}
+                    </TableCell>
                     <TableCell className="text-sm whitespace-nowrap hidden sm:table-cell">
                       {order.shipping_method === "amazon" ? "Amazon" : order.courier_name || "Courier"}
                     </TableCell>
-                    <TableCell className="hidden sm:table-cell">{order.items?.length}</TableCell>
+                    <TableCell className="hidden sm:table-cell text-xs">
+                      {(order.items || []).map((it, i) => <div key={i} className="whitespace-nowrap">{it.product_name} <b>× {it.quantity ?? 1}</b></div>)}
+                    </TableCell>
                     <TableCell><Badge variant="outline" className={`text-xs capitalize ${STATUS_BADGE[order.status]}`}>{order.status}</Badge></TableCell>
                     <TableCell>
                       <div className="flex gap-1">
@@ -308,7 +315,7 @@ function PackForm({ order, staffList, onSave, onCancel, saving, onCamera }) {
       <Separator />
       <Label className="text-sm font-medium">Packaging Images</Label>
       {order.items?.map(item => (
-        <ImageUploadRow key={item.product_name} label={item.product_name} images={itemImages[item.product_name] || []} target="item" itemKey={item.product_name} />
+        <ImageUploadRow key={item.product_name} label={<>{item.product_name} <span className="ml-1 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200 px-1.5 py-0.5 font-bold normal-case" data-testid="am-pkg-qty">Qty {item.quantity ?? 1}{item.unit ? " " + item.unit : ""}</span></>} images={itemImages[item.product_name] || []} target="item" itemKey={item.product_name} />
       ))}
       <ImageUploadRow label="Full Order Images" images={orderImages} target="order" />
       <ImageUploadRow label="Packed Box Images" images={packedBoxImages} target="packed_box" />
