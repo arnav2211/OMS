@@ -12,8 +12,16 @@ import {
   LogOut, Sun, Moon, Menu, X, Plus, UserCircle, Home, Search,
   FileText, TrendingUp, Bell, ShoppingBag, Megaphone,
   ChevronDown, Layers, Navigation, IndianRupee, FileCheck, Rocket, Timer, Activity, CalendarDays, Tag,
-  Files,
+  Files, MoreVertical, PlayCircle,
 } from "lucide-react";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+
+// Hindi training videos (files live in /var/www/oms/training on the server).
+const TRAINING_VIDEOS = {
+  telecaller: { title: "Telecaller guide", src: "/training/telecaller-guide.mp4" },
+  packaging: { title: "Packing guide", src: "/training/packing-guide.mp4" },
+};
+const TRAINING_BY_ROLE = { telecaller: ["telecaller"], packaging: ["packaging"], admin: ["telecaller", "packaging"] };
 import api from "@/lib/api";
 import { toast } from "sonner";
 import { AlertListener } from "@/components/AlertListener";
@@ -117,6 +125,8 @@ export default function Layout({ children }) {
   const [notifCount, setNotifCount] = useState(0);
   const [expandedGroup, setExpandedGroup] = useState(null);
   const [hoverGroup, setHoverGroup] = useState(null);
+  const [trainingVideo, setTrainingVideo] = useState(null);
+  const myVideos = (TRAINING_BY_ROLE[user?.role] || []).map(k => TRAINING_VIDEOS[k]);
   const hoverTimeout = useRef(null);
   const lastCheckRef = useRef(localStorage.getItem("citspray_last_notif_check") || new Date(Date.now() - 86400000).toISOString());
 
@@ -329,9 +339,35 @@ export default function Layout({ children }) {
               <p className="text-sm font-medium truncate">{user?.name}</p>
               <p className="text-xs text-muted-foreground capitalize">{user?.role}</p>
             </div>
+            {myVideos.length > 0 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon" className="h-8 w-8 shrink-0" title="Training videos" data-testid="sidebar-user-menu">
+                    <MoreVertical className="w-4 h-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" side="top">
+                  <DropdownMenuLabel>Training videos</DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  {myVideos.map(v => (
+                    <DropdownMenuItem key={v.src} onClick={() => setTrainingVideo(v)} data-testid={`training-video-${v.src.split("/").pop()}`}>
+                      <PlayCircle className="w-4 h-4 mr-2" />{v.title}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
           </div>
         </div>
       </aside>
+      <Dialog open={!!trainingVideo} onOpenChange={(o) => { if (!o) setTrainingVideo(null); }}>
+        <DialogContent className="max-w-4xl p-3 sm:p-4">
+          <DialogHeader><DialogTitle>{trainingVideo?.title}</DialogTitle></DialogHeader>
+          {trainingVideo && (
+            <video key={trainingVideo.src} src={trainingVideo.src} controls autoPlay playsInline className="w-full rounded-lg bg-black aspect-video" data-testid="training-video-player" />
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col overflow-hidden">
