@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
 import { Upload, Camera, X, ScanBarcode, Loader2, Crop, Check, RotateCw, RotateCcw } from "lucide-react";
 import { rotateImageFile } from "@/lib/rotateImage";
+import { ImageDropPaste } from "@/components/ImageDropPaste";
 
 function getCroppedBlob(imgEl, crop) {
   return new Promise((resolve) => {
@@ -237,6 +238,8 @@ export function SlipScanner({ onBarcodeDetected, slipImages, onSlipImagesChange 
   }
 
   return (
+    <ImageDropPaste multiple={false} disabled={uploading} testId="slip-drop"
+      onFiles={(files) => handleFileSelect({ target: { files, value: "" } })}>
     <div className="space-y-3">
       <div className="flex items-center gap-2 flex-wrap">
         <input type="file" ref={fileInputRef} className="hidden" accept="image/*" onChange={handleFileSelect} />
@@ -292,5 +295,6 @@ export function SlipScanner({ onBarcodeDetected, slipImages, onSlipImagesChange 
         </div>
       )}
     </div>
+    </ImageDropPaste>
   );
 }

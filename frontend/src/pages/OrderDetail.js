@@ -31,6 +31,7 @@ import ExtraShipments from "@/components/ExtraShipments";
 import { shareFiles, prefetchFiles } from "@/lib/shareFiles";
 import SplitPayments, { SPLIT_MODE, SPLIT_LABEL, splitTotal, splitStatus, blankSplitRows } from "@/components/SplitPayments";
 import { ItemHistoryButton } from "@/components/ItemHistory";
+import { ImageDropPaste } from "@/components/ImageDropPaste";
 
 const STATUS_COLORS = { new: "bg-blue-100 text-blue-800", packaging: "bg-yellow-100 text-yellow-800", packed: "bg-green-100 text-green-800", dispatched: "bg-purple-100 text-purple-800" };
 
@@ -1813,7 +1814,7 @@ function PaymentSection({ order, user, canEditPayment, isDispatched, isAdmin, or
               <div><Label className="text-sm">Balance</Label><Input type="number" value={balanceAmount} readOnly className="bg-muted" /></div>
             </div>
           )}
-          <div>
+          <ImageDropPaste testId="pay-screenshot-drop" onFiles={files => handleScreenshotUpload({ target: { files, value: "" } })}>
             <Label className="text-sm">Payment Screenshots</Label>
             <div className="flex flex-wrap gap-2 mt-1">
               <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90">
@@ -1838,7 +1839,7 @@ function PaymentSection({ order, user, canEditPayment, isDispatched, isAdmin, or
                 ))}
               </div>
             )}
-          </div>
+          </ImageDropPaste>
           <div className="flex justify-end">
             <Button onClick={savePayment} disabled={saving} data-testid="save-payment-btn">{saving ? "Saving..." : "Save Payment"}</Button>
           </div>

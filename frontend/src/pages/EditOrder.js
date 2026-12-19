@@ -26,6 +26,7 @@ import {
 import SplitPayments, { SPLIT_MODE, SPLIT_LABEL, splitTotal, splitStatus, blankSplitRows } from "@/components/SplitPayments";
 import { BillToSelect, BillingEntitiesEditor, entitiesInvalid } from "@/components/BillingEntities";
 import { useItemHistory, PastRateHint, ItemHistoryDialog } from "@/components/ItemHistory";
+import { ImageDropPaste } from "@/components/ImageDropPaste";
 
 const UNITS = ["mL", "L", "g", "Kg", "pcs", ""];
 const SHIPPING_METHODS = [
@@ -1209,7 +1210,7 @@ export default function EditOrder() {
                   <div><Label>Balance</Label><Input type="number" value={balanceAmount} readOnly className="bg-muted" /></div>
                 </div>
               )}
-              <div>
+              <ImageDropPaste testId="edit-payment-screenshot-drop" onFiles={files => handleScreenshotUpload({ target: { files, value: "" } })}>
                 <Label>Payment Screenshots</Label>
                 <div className="flex flex-wrap gap-2 mt-1">
                   <label className="cursor-pointer inline-flex items-center px-4 py-2 rounded-lg text-sm font-medium bg-primary text-primary-foreground hover:bg-primary/90">
@@ -1234,7 +1235,7 @@ export default function EditOrder() {
                     ))}
                   </div>
                 )}
-              </div>
+              </ImageDropPaste>
             </CardContent>
           </Card>
 
