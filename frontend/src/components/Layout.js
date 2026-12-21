@@ -11,7 +11,7 @@ import {
   Package, Truck, Users, BarChart3, ClipboardList, Settings,
   LogOut, Sun, Moon, Menu, X, Plus, UserCircle, Home, Search,
   FileText, TrendingUp, Bell, ShoppingBag, Megaphone,
-  ChevronDown, Layers, Navigation, IndianRupee, FileCheck, Rocket, Timer, Activity, CalendarDays, Tag,
+  ChevronDown, Layers, IndianRupee, FileCheck, Rocket, Timer, Activity, CalendarDays, Tag,
   Files, MoreVertical, PlayCircle,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -87,7 +87,6 @@ const NAV_ITEMS = {
     { label: "Product Documents", icon: Files, path: "/documents" },
     { label: "Item Analytics", icon: TrendingUp, path: "/item-analytics" },
     { label: "Users", icon: Settings, path: "/users" },
-    { label: "Field Tracking", icon: Navigation, path: "/tracking" },
     { label: "Alerts", icon: Megaphone, path: "/admin-alerts" },
     { label: "Security Log", icon: Settings, path: "/security-log" },
     { label: "Courier Expenses", icon: IndianRupee, path: "/courier-expenses" },

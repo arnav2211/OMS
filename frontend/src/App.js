@@ -31,8 +31,9 @@ import ShiprocketChecker from "@/pages/ShiprocketChecker";
 import IndiaPostCalculator from "@/pages/IndiaPostCalculator";
 import CourierExpenses from "@/pages/CourierExpenses";
 import DTDCBillCheck from "@/pages/DTDCBillCheck";
-import FieldTracking from "@/pages/admin/FieldTracking";
 import FieldHome from "@/pages/field/FieldHome";
+import FieldVisits from "@/pages/field/FieldVisits";
+import FieldLayout, { FIELD_PATHS } from "@/pages/field/FieldLayout";
 import MyWork from "@/pages/packaging/MyWork";
 import PackingLive from "@/pages/admin/PackingLive";
 import MyLeave from "@/pages/MyLeave";
@@ -46,8 +47,12 @@ function ProtectedRoute({ children, allowedRoles }) {
   const { user, loading } = useAuth();
   if (loading) return <div className="flex items-center justify-center h-screen text-muted-foreground">Loading...</div>;
   if (!user) return <Navigate to="/login" replace />;
-  // Field executives are location-only: they never see the OMS, on any route.
-  if (user.role === "field_executive") return <FieldHome />;
+  // Field sales login: its own mobile app with only its own orders/PIs/customers.
+  if (user.role === "field_executive") {
+    const path = window.location.pathname;
+    if (!FIELD_PATHS.some((re) => re.test(path))) return <Navigate to="/" replace />;
+    return <FieldLayout>{children}</FieldLayout>;
+  }
   if (allowedRoles && !allowedRoles.includes(user.role)) return <Navigate to="/" replace />;
   return <Layout>{children}</Layout>;
 }
@@ -55,6 +60,7 @@ function ProtectedRoute({ children, allowedRoles }) {
 function DashboardRouter() {
   const { user } = useAuth();
   if (!user) return <Navigate to="/login" replace />;
+  if (user.is_field) return <FieldHome />;      // field layout shows him as "telecaller"
   switch (user.role) {
     case "admin": return <AdminDashboard />;
     case "telecaller": return <TelecallerDashboard />;
@@ -62,6 +68,7 @@ function DashboardRouter() {
     case "dispatch": return <DispatchDashboard />;
     case "accounts": return <AccountsDashboard />;
     case "media": return <Stickers />;
+    case "field_executive": return <FieldHome />;
     default: return <TelecallerDashboard />;
   }
 }
@@ -88,7 +95,7 @@ function AppRoutes() {
       <Route path="/stickers" element={<ProtectedRoute allowedRoles={["admin", "media"]}><Stickers /></ProtectedRoute>} />
       <Route path="/documents" element={<ProtectedRoute allowedRoles={["admin", "media"]}><ProductDocuments /></ProtectedRoute>} />
       <Route path="/users" element={<ProtectedRoute allowedRoles={["admin"]}><UserManagement /></ProtectedRoute>} />
-      <Route path="/tracking" element={<ProtectedRoute allowedRoles={["admin"]}><FieldTracking /></ProtectedRoute>} />
+      <Route path="/visits" element={<ProtectedRoute allowedRoles={["field_executive"]}><FieldVisits /></ProtectedRoute>} />
       <Route path="/amazon-orders" element={<ProtectedRoute allowedRoles={["admin", "packaging", "media", "accounts"]}><AmazonOrders /></ProtectedRoute>} />
       <Route path="/amazon-orders/:id" element={<ProtectedRoute allowedRoles={["admin", "packaging", "dispatch", "media", "accounts"]}><AmazonOrderDetail /></ProtectedRoute>} />
       <Route path="/amazon-packing" element={<ProtectedRoute allowedRoles={["admin", "packaging"]}><AmazonPacking /></ProtectedRoute>} />

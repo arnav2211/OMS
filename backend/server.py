@@ -759,13 +759,69 @@ def create_token(user_id: str, role: str, name: str, username: str) -> str:
         JWT_SECRET, algorithm=JWT_ALGORITHM
     )
 
-# Paths a field_executive account is permitted to reach. Everything else in the
-# OMS (orders, customers, PIs, analytics, ...) is blocked for this role at the
-# API layer so the account can only be used for location reporting.
+# ─── Field sales login (role field_executive) ─────────────────────────────
+# A field manager works in his own walled-off space: his own customers (copies,
+# even when the main OMS already has the party), his own orders and PIs, plus
+# visit reports and on-duty location. His orders still go to packing/dispatch
+# like a telecaller's. Two layers keep him in his space:
+#   1. an allow-list of routes (everything else in the OMS answers 403), and
+#   2. an ownership check on every /orders/{id}, /customers/{id} and
+#      /proforma-invoices/{id} path, so guessing someone else's id gives 404.
+# On the allowed OMS routes he is treated as a telecaller (role "telecaller",
+# is_field=True), so the existing order/PI rules apply unchanged.
 FIELD_EXECUTIVE_ALLOWED_PREFIXES = (
     "/api/auth/",
-    "/api/location/",
+    "/api/location/ping",
+    "/api/location/batch",
+    "/api/field/",
 )
+FIELD_OMS_RE = re.compile(
+    r"^/api/("
+    r"customers(/count)?"
+    r"|customers/[^/]+(/(addresses(/[^/]+)?|orders|item-history))?"
+    r"|orders|orders/my-notifications"
+    r"|orders/[^/]+(/(duplicate|make-pi|request-edit|images|notify-dispatch|payment-check))?"
+    r"|proforma-invoices|proforma-invoices/[^/]+(/(duplicate|mark-converted|pdf))?"
+    r"|courier-status/[^/]+|work/packed-by/[^/]+"
+    r"|upload|scan-barcode|slip-orientation|uploads/rotate"
+    r"|gst-verify/[^/]+|items/suggest|items/spellcheck"
+    r")$")
+FIELD_GET_ONLY = ("/api/settings", "/api/packaging-staff")
+_FIELD_KEYWORDS = {"count", "my-notifications"}
+
+
+async def _field_owns(uid: str, path: str) -> bool:
+    """True when the record named in the path belongs to this field user (or the
+    path names no single record)."""
+    m = re.match(r"^/api/(orders|customers|proforma-invoices|courier-status|work/packed-by)/([^/]+)", path)
+    if not m or m.group(2) in _FIELD_KEYWORDS:
+        return True
+    kind, rid = m.group(1), m.group(2)
+    if kind == "customers":
+        return bool(await db.customers.find_one({"id": rid, "field_owner": uid}, {"_id": 1}))
+    if kind == "proforma-invoices":
+        return bool(await db.proforma_invoices.find_one({"id": rid, "created_by": uid}, {"_id": 1}))
+    return bool(await db.orders.find_one({"id": rid, "telecaller_id": uid}, {"_id": 1}))
+
+
+def _field_may_use(user, customer, *_ignored) -> bool:
+    """A field user may only put his own customers on an order / PI."""
+    return (not user.get("is_field")) or customer.get("field_owner") == user["id"]
+
+
+async def _field_addrs_ok(customer_id, *addr_ids) -> bool:
+    for a in addr_ids:
+        if a and not await db.addresses.find_one({"id": a, "customer_id": customer_id}, {"_id": 1}):
+            return False
+    return True
+
+
+def _customer_space(user) -> dict:
+    """Mongo filter for the customers a user may see / clash with: a field user
+    only his own copies, everyone else only the main book."""
+    if user.get("is_field") or user.get("role") == "field_executive":
+        return {"field_owner": user["id"]}
+    return {"field_owner": {"$exists": False}}
 # The media (sticker) team sees only its sticker queue.
 MEDIA_ALLOWED_PREFIXES = (
     "/api/auth/",
@@ -815,20 +871,31 @@ async def get_current_user(request: Request, credentials: HTTPAuthorizationCrede
         fv["role"] = user.get("role")
     if user.get("role") == "field_executive":
         path = request.url.path
-        if not any(path.startswith(p) for p in FIELD_EXECUTIVE_ALLOWED_PREFIXES):
-            raise HTTPException(status_code=403, detail="Not authorized for this resource")
+        if any(path.startswith(p) for p in FIELD_EXECUTIVE_ALLOWED_PREFIXES):
+            return user
+        if not (FIELD_OMS_RE.match(path)
+                or (request.method in ("GET", "HEAD") and path in FIELD_GET_ONLY)):
+            raise HTTPException(status_code=403, detail="Not available on the field login")
+        if not await _field_owns(user["id"], path):
+            raise HTTPException(status_code=404, detail="Not found")
+        return {**user, "role": "telecaller", "is_field": True}
     if user.get("role") == "media":
         if not _media_may(request.method, request.url.path):
             raise HTTPException(status_code=403, detail="View only: the media team can only dispatch orders")
     return user
 
-async def get_user_from_token_param(token: str):
-    """Authenticate user from a query parameter token (for endpoints opened in new tabs like PDF print)."""
+async def get_user_from_token_param(token: str, field_ok: bool = False):
+    """Authenticate user from a query parameter token (for endpoints opened in new tabs like PDF print).
+    The field login is refused unless the route checks ownership itself (field_ok=True)."""
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
         user = await db.users.find_one({"id": payload["user_id"]}, {"_id": 0})
         if not user or not user.get("active", True):
             raise HTTPException(status_code=401, detail="User not found or inactive")
+        if user.get("role") == "field_executive":
+            if not field_ok:
+                raise HTTPException(status_code=403, detail="Not available on the field login")
+            return {**user, "role": "telecaller", "is_field": True}
         return user
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
@@ -1022,6 +1089,8 @@ async def startup():
     await db.edit_permissions.create_index("user_id")
     await db.locations.create_index([("user_id", 1), ("ts", 1)])
     await db.locations.create_index("ts")
+    await db.field_visits.create_index([("user_id", 1), ("date", 1)])
+    await db.field_duty.create_index([("user_id", 1), ("ended_at", 1)])
 
     existing = await db.users.find_one({"username": "admin"})
     if not existing:
@@ -1202,12 +1271,12 @@ async def create_customer(req: CustomerCreate, user=Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="Invalid email format")
     # Check duplicate phone
     if phones:
-        existing_phone = await db.customers.find_one({"phone_numbers": {"$in": phones}}, {"_id": 0})
+        existing_phone = await db.customers.find_one({"phone_numbers": {"$in": phones}, **_customer_space(user)}, {"_id": 0})
         if existing_phone:
             raise HTTPException(status_code=400, detail=f"Phone number already exists for customer: {existing_phone['name']}")
     # Check duplicate GST
     if req.gst_no:
-        existing_gst = await db.customers.find_one({"$and": [{"gst_no": req.gst_no.upper()}, {"gst_no": {"$ne": ""}}]}, {"_id": 0})
+        existing_gst = await db.customers.find_one({"$and": [{"gst_no": req.gst_no.upper()}, {"gst_no": {"$ne": ""}}, _customer_space(user)]}, {"_id": 0})
         if existing_gst:
             raise HTTPException(status_code=400, detail=f"GST number already exists for customer: {existing_gst['name']}")
     doc = {
@@ -1222,26 +1291,28 @@ async def create_customer(req: CustomerCreate, user=Depends(get_current_user)):
         "created_at": datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat()
     }
+    if user.get("is_field"):
+        doc["field_owner"] = user["id"]
     await db.customers.insert_one(doc)
     created = await db.customers.find_one({"id": doc["id"]}, {"_id": 0})
     return created
 
 @api_router.get("/customers")
 async def list_customers(search: Optional[str] = None, user=Depends(get_current_user)):
-    query = {}
+    query = dict(_customer_space(user))
     if search:
-        query = {"$or": [
+        query["$or"] = [
             {"name": {"$regex": search, "$options": "i"}},
             {"phone_numbers": {"$regex": search, "$options": "i"}},
             {"gst_no": {"$regex": search, "$options": "i"}},
             {"alias": {"$regex": search, "$options": "i"}},
-        ]}
+        ]
     customers = await db.customers.find(query, {"_id": 0}).sort("name", 1).to_list(500)
     return customers
 
 @api_router.get("/customers/count")
 async def get_customers_count(user=Depends(get_current_user)):
-    count = await db.customers.count_documents({})
+    count = await db.customers.count_documents(_customer_space(user))
     return {"count": count}
 
 @api_router.get("/customers/{customer_id}")
@@ -1269,13 +1340,13 @@ async def update_customer(customer_id: str, req: CustomerCreate, user=Depends(ge
         raise HTTPException(status_code=400, detail="Invalid email format")
     if phones:
         existing_phone = await db.customers.find_one(
-            {"phone_numbers": {"$in": phones}, "id": {"$ne": customer_id}}, {"_id": 0}
+            {"phone_numbers": {"$in": phones}, "id": {"$ne": customer_id}, **_customer_space(user)}, {"_id": 0}
         )
         if existing_phone:
             raise HTTPException(status_code=400, detail=f"Phone number already exists for customer: {existing_phone['name']}")
     if req.gst_no:
         existing_gst = await db.customers.find_one(
-            {"$and": [{"gst_no": req.gst_no.upper()}, {"gst_no": {"$ne": ""}}, {"id": {"$ne": customer_id}}]}, {"_id": 0}
+            {"$and": [{"gst_no": req.gst_no.upper()}, {"gst_no": {"$ne": ""}}, {"id": {"$ne": customer_id}}, _customer_space(user)]}, {"_id": 0}
         )
         if existing_gst:
             raise HTTPException(status_code=400, detail=f"GST number already exists for customer: {existing_gst['name']}")
@@ -1559,10 +1630,12 @@ def _website_item_fix(d: dict) -> dict:
 @api_router.post("/orders")
 async def create_order(req: OrderCreate, user=Depends(get_current_user)):
     company = company_of({"company": req.company})
-    order_number = await next_document_number(company, "order")
     customer = await db.customers.find_one({"id": req.customer_id}, {"_id": 0})
-    if not customer:
+    if not customer or not _field_may_use(user, customer, req.billing_address_id, req.shipping_address_id):
         raise HTTPException(status_code=404, detail="Customer not found")
+    if user.get("is_field") and not await _field_addrs_ok(req.customer_id, req.billing_address_id, req.shipping_address_id):
+        raise HTTPException(status_code=404, detail="Address not found")
+    order_number = await next_document_number(company, "order")
 
     # Fetch addresses
     billing_addr = None
@@ -1725,6 +1798,8 @@ async def create_order(req: OrderCreate, user=Depends(get_current_user)):
     }
     _apply_split(order_doc, grand_total)          # split payment rows decide paid / status / mode
     order_doc["billing_entity"] = _resolve_entity(customer, req.billing_entity_id)
+    if user.get("is_field"):
+        order_doc["field_owner"] = user["id"]
     await db.orders.insert_one(order_doc)
     created = await db.orders.find_one({"id": order_doc["id"]}, {"_id": 0})
     if order_doc.get("shopify_order_id") and _shopify_configured():
@@ -1758,6 +1833,8 @@ async def list_orders(
     user=Depends(get_current_user)
 ):
     query = {}
+    if user.get("is_field"):       # field login: only his own orders, never "view all"
+        view_all, telecaller_id = False, None
     # Role-based filtering
     if not view_all:
         if user["role"] == "telecaller":
@@ -6385,10 +6462,13 @@ async def create_pi(req: PICreate, user=Depends(get_current_user)):
     if user["role"] not in ["admin", "telecaller"]:
         raise HTTPException(status_code=403, detail="Admin or telecaller only")
     company = company_of({"company": req.company})
-    pi_number = await next_document_number(company, "pi")
     customer = await db.customers.find_one({"id": req.customer_id}, {"_id": 0})
-    if not customer:
+    if not customer or not _field_may_use(user, customer):
         raise HTTPException(status_code=404, detail="Customer not found")
+    if user.get("is_field") and not await _field_addrs_ok(req.customer_id, getattr(req, "billing_address_id", None),
+                                                          getattr(req, "shipping_address_id", None)):
+        raise HTTPException(status_code=404, detail="Address not found")
+    pi_number = await next_document_number(company, "pi")
     items = []
     subtotal = 0
     total_gst = 0
@@ -6885,6 +6965,8 @@ async def convert_pi_to_order(pi_id: str, body: dict, user=Depends(get_current_u
         "created_at": datetime.now(timezone.utc).isoformat(),
         "updated_at": datetime.now(timezone.utc).isoformat()
     }
+    if user.get("is_field"):
+        order_doc["field_owner"] = user["id"]
     await db.orders.insert_one(order_doc)
     await db.proforma_invoices.update_one(
         {"id": pi_id},
@@ -6898,8 +6980,10 @@ async def convert_pi_to_order(pi_id: str, body: dict, user=Depends(get_current_u
 async def generate_pi_pdf(pi_id: str, token: str = ""):
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    await get_user_from_token_param(token)
+    tok_user = await get_user_from_token_param(token, field_ok=True)
     pi = await db.proforma_invoices.find_one({"id": pi_id}, {"_id": 0})
+    if pi and tok_user.get("is_field") and pi.get("created_by") != tok_user["id"]:
+        pi = None
     if not pi:
         raise HTTPException(status_code=404, detail="PI not found")
     customer = _bill_customer(pi, await db.customers.find_one({"id": pi["customer_id"]}, {"_id": 0}))
@@ -17418,6 +17502,9 @@ async def _store_pings(user: dict, pings: List[LocationPing]) -> int:
 async def location_ping(ping: LocationPing, user=Depends(get_current_user)):
     if user["role"] not in ("field_executive", "admin"):
         raise HTTPException(status_code=403, detail="Not a tracking account")
+    if user["role"] == "field_executive" and not await _open_duty(user["id"]):
+        # Location is shared only between Start Day and End Day.
+        raise HTTPException(status_code=409, detail="Off duty: tracking is off")
     count = await _store_pings(user, [ping])
     return {"stored": count}
 
@@ -17426,6 +17513,9 @@ async def location_ping(ping: LocationPing, user=Depends(get_current_user)):
 async def location_batch(batch: LocationBatch, user=Depends(get_current_user)):
     if user["role"] not in ("field_executive", "admin"):
         raise HTTPException(status_code=403, detail="Not a tracking account")
+    if user["role"] == "field_executive" and not await _open_duty(user["id"]):
+        # Location is shared only between Start Day and End Day.
+        raise HTTPException(status_code=409, detail="Off duty: tracking is off")
     count = await _store_pings(user, batch.pings)
     return {"stored": count}
 
@@ -17523,6 +17613,302 @@ async def location_staypoints(
 
     stays.sort(key=lambda s: s["duration_min"], reverse=True)
     return {"user_id": user_id, "date": date, "stay_points": stays}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# FIELD SALES — duty days, visit reports, and the admin views for
+# track.mangalamagro.in (nothing here is shown inside the OMS website)
+# ════════════════════════════════════════════════════════════════════════════
+FIELD_CONSENT_VERSION = 1
+VISIT_PURPOSES = ["New lead", "Follow-up", "Order collection", "Payment collection",
+                  "Sample / demo", "Complaint / service", "Other"]
+VISIT_OUTCOMES = ["Order received", "Interested", "Call back later", "Payment collected",
+                  "Not interested", "Other"]
+
+
+class FieldGeo(BaseModel):
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    accuracy: Optional[float] = None
+
+
+class VisitIn(BaseModel):
+    customer_id: Optional[str] = None
+    customer_name: str = ""
+    contact_phone: str = ""
+    purpose: str = "Other"
+    outcome: str = "Other"
+    notes: str = ""
+    next_follow_up: Optional[str] = None          # YYYY-MM-DD
+    photos: List[str] = []
+    order_value: Optional[float] = None
+    geo: Optional[FieldGeo] = None
+
+
+def _require_field(user):
+    if user.get("role") != "field_executive":
+        raise HTTPException(status_code=403, detail="Field login only")
+
+
+def _ist_today() -> str:
+    return datetime.now(timezone.utc).astimezone(IST).strftime("%Y-%m-%d")
+
+
+async def _open_duty(uid: str):
+    return await db.field_duty.find_one({"user_id": uid, "ended_at": None}, {"_id": 0})
+
+
+def _geo_dict(g: Optional[FieldGeo]):
+    if not g or g.lat is None or g.lng is None:
+        return None
+    return {"lat": g.lat, "lng": g.lng, "accuracy": g.accuracy}
+
+
+async def _day_distance_km(uid: str, start: str, end: str) -> float:
+    total, prev = 0.0, None
+    async for p in db.locations.find({"user_id": uid, "ts": {"$gte": start, "$lt": end}},
+                                     {"_id": 0, "lat": 1, "lng": 1, "accuracy": 1}).sort("ts", 1):
+        if (p.get("accuracy") or 0) > 100:
+            continue
+        if prev is not None:
+            d = _haversine_m(prev["lat"], prev["lng"], p["lat"], p["lng"])
+            if d >= 15:                 # ignore GPS jitter while standing still
+                total += d
+                prev = p
+        else:
+            prev = p
+    return round(total / 1000.0, 1)
+
+
+@api_router.get("/field/me")
+async def field_me(user=Depends(get_current_user)):
+    _require_field(user)
+    today = _ist_today()
+    start, end = _ist_day_bounds(today)
+    visits = await db.field_visits.count_documents({"user_id": user["id"], "date": today})
+    orders = await db.orders.find({"telecaller_id": user["id"], "created_at": {"$gte": start, "$lt": end}},
+                                  {"_id": 0, "grand_total": 1}).to_list(500)
+    pis = await db.proforma_invoices.count_documents({"created_by": user["id"], "created_at": {"$gte": start, "$lt": end}})
+    due = await db.field_visits.find(
+        {"user_id": user["id"], "next_follow_up": {"$ne": None, "$lte": today}, "follow_up_done": {"$ne": True}},
+        {"_id": 0}).sort("next_follow_up", 1).to_list(50)
+    return {
+        "consent": (user.get("field_consent") or {}).get("version") == FIELD_CONSENT_VERSION,
+        "consent_at": (user.get("field_consent") or {}).get("at"),
+        "duty": await _open_duty(user["id"]),
+        "today": {"date": today, "visits": visits, "orders": len(orders),
+                  "order_value": round(sum(o.get("grand_total") or 0 for o in orders), 2), "pis": pis,
+                  "km": await _day_distance_km(user["id"], start, end)},
+        "follow_ups_due": due,
+        "purposes": VISIT_PURPOSES, "outcomes": VISIT_OUTCOMES,
+    }
+
+
+@api_router.post("/field/consent")
+async def field_consent(user=Depends(get_current_user)):
+    _require_field(user)
+    at = datetime.now(timezone.utc).isoformat()
+    await db.users.update_one({"id": user["id"]}, {"$set": {"field_consent": {"version": FIELD_CONSENT_VERSION, "at": at}}})
+    await _sec_log("field_consent", username=user.get("username"))
+    return {"ok": True, "at": at}
+
+
+@api_router.post("/field/day/start")
+async def field_day_start(geo: FieldGeo, user=Depends(get_current_user)):
+    _require_field(user)
+    if (user.get("field_consent") or {}).get("version") != FIELD_CONSENT_VERSION:
+        raise HTTPException(status_code=400, detail="Please accept the location notice first")
+    open_d = await _open_duty(user["id"])
+    if open_d:
+        return open_d
+    now = datetime.now(timezone.utc).isoformat()
+    doc = {"id": str(uuid.uuid4()), "user_id": user["id"], "user_name": user.get("name", ""),
+           "date": _ist_today(), "started_at": now, "start_geo": _geo_dict(geo), "ended_at": None}
+    await db.field_duty.insert_one(doc)
+    if doc["start_geo"]:
+        await _store_pings(user, [LocationPing(**{**doc["start_geo"], "ts": now})])
+    doc.pop("_id", None)
+    return doc
+
+
+@api_router.post("/field/day/end")
+async def field_day_end(geo: FieldGeo, user=Depends(get_current_user)):
+    _require_field(user)
+    open_d = await _open_duty(user["id"])
+    if not open_d:
+        return {"ok": True, "duty": None}
+    now = datetime.now(timezone.utc).isoformat()
+    g = _geo_dict(geo)
+    if g:
+        await _store_pings(user, [LocationPing(**{**g, "ts": now})])
+    await db.field_duty.update_one({"id": open_d["id"]}, {"$set": {"ended_at": now, "end_geo": g}})
+    return {"ok": True, "duty": None}
+
+
+@api_router.get("/field/customers")
+async def field_customer_pick(search: str = "", user=Depends(get_current_user)):
+    """His own customers, for the visit form."""
+    _require_field(user)
+    q = {"field_owner": user["id"]}
+    if search.strip():
+        rx = {"$regex": re.escape(search.strip()), "$options": "i"}
+        q["$or"] = [{"name": rx}, {"alias": rx}, {"phone_numbers": rx}]
+    return await db.customers.find(q, {"_id": 0, "id": 1, "name": 1, "phone_numbers": 1, "alias": 1}
+                                   ).sort("name", 1).to_list(30)
+
+
+@api_router.get("/field/visits")
+async def field_visits(date: Optional[str] = None, days: int = 1, user=Depends(get_current_user)):
+    _require_field(user)
+    end = date or _ist_today()
+    d_end = datetime.strptime(end, "%Y-%m-%d")
+    d_from = (d_end - timedelta(days=max(1, min(days, 62)) - 1)).strftime("%Y-%m-%d")
+    return await db.field_visits.find({"user_id": user["id"], "date": {"$gte": d_from, "$lte": end}},
+                                      {"_id": 0}).sort("at", -1).to_list(500)
+
+
+async def _visit_customer(user, v: VisitIn):
+    name, cid = v.customer_name.strip(), None
+    if v.customer_id:
+        c = await db.customers.find_one({"id": v.customer_id, "field_owner": user["id"]}, {"_id": 0, "id": 1, "name": 1})
+        if not c:
+            raise HTTPException(status_code=404, detail="Customer not found")
+        cid, name = c["id"], c["name"]
+    if not name:
+        raise HTTPException(status_code=400, detail="Customer / shop name is required")
+    return cid, name
+
+
+@api_router.post("/field/visits")
+async def field_visit_create(v: VisitIn, user=Depends(get_current_user)):
+    _require_field(user)
+    cid, name = await _visit_customer(user, v)
+    now = datetime.now(timezone.utc).isoformat()
+    duty = await _open_duty(user["id"])
+    doc = {"id": str(uuid.uuid4()), "user_id": user["id"], "user_name": user.get("name", ""),
+           "date": _ist_today(), "at": now, "customer_id": cid, "customer_name": name,
+           "contact_phone": v.contact_phone.strip(), "purpose": v.purpose, "outcome": v.outcome,
+           "notes": v.notes.strip(), "next_follow_up": v.next_follow_up or None, "follow_up_done": False,
+           "photos": [p for p in v.photos if isinstance(p, str)][:6], "order_value": v.order_value,
+           "geo": _geo_dict(v.geo), "on_duty": bool(duty), "duty_id": (duty or {}).get("id")}
+    await db.field_visits.insert_one(doc)
+    if doc["geo"] and duty:
+        await _store_pings(user, [LocationPing(**{**doc["geo"], "ts": now})])
+    # Logging a visit for a customer closes his older follow-ups with them.
+    if cid:
+        await db.field_visits.update_many({"user_id": user["id"], "customer_id": cid, "id": {"$ne": doc["id"]},
+                                           "follow_up_done": {"$ne": True}}, {"$set": {"follow_up_done": True}})
+    doc.pop("_id", None)
+    return doc
+
+
+@api_router.put("/field/visits/{visit_id}")
+async def field_visit_update(visit_id: str, v: VisitIn, user=Depends(get_current_user)):
+    _require_field(user)
+    old = await db.field_visits.find_one({"id": visit_id, "user_id": user["id"]}, {"_id": 0})
+    if not old:
+        raise HTTPException(status_code=404, detail="Visit not found")
+    if old["date"] != _ist_today():
+        raise HTTPException(status_code=400, detail="Only today's visits can be edited")
+    cid, name = await _visit_customer(user, v)
+    upd = {"customer_id": cid, "customer_name": name, "contact_phone": v.contact_phone.strip(),
+           "purpose": v.purpose, "outcome": v.outcome, "notes": v.notes.strip(),
+           "next_follow_up": v.next_follow_up or None, "photos": v.photos[:6], "order_value": v.order_value,
+           "edited_at": datetime.now(timezone.utc).isoformat()}
+    await db.field_visits.update_one({"id": visit_id}, {"$set": upd})
+    return {**old, **upd}
+
+
+@api_router.post("/field/visits/{visit_id}/follow-up-done")
+async def field_follow_up_done(visit_id: str, user=Depends(get_current_user)):
+    _require_field(user)
+    r = await db.field_visits.update_one({"id": visit_id, "user_id": user["id"]}, {"$set": {"follow_up_done": True}})
+    if not r.matched_count:
+        raise HTTPException(status_code=404, detail="Visit not found")
+    return {"ok": True}
+
+
+# ── Admin views (served to track.mangalamagro.in) ──────────────────────────
+@api_router.get("/track/team")
+async def track_team(admin=Depends(require_admin)):
+    today = _ist_today()
+    start, end = _ist_day_bounds(today)
+    out = []
+    async for u in db.users.find({"role": "field_executive"}, {"_id": 0, "id": 1, "name": 1, "username": 1, "active": 1}):
+        last = await db.locations.find({"user_id": u["id"]}, {"_id": 0}).sort("ts", -1).limit(1).to_list(1)
+        duty = await _open_duty(u["id"])
+        out.append({**u, "last_fix": last[0] if last else None, "duty": duty,
+                    "visits_today": await db.field_visits.count_documents({"user_id": u["id"], "date": today}),
+                    "km_today": await _day_distance_km(u["id"], start, end)})
+    return out
+
+
+@api_router.get("/track/day/{user_id}")
+async def track_day(user_id: str, date: Optional[str] = None, admin=Depends(require_admin)):
+    date = date or _ist_today()
+    start, end = _ist_day_bounds(date)
+    points = await db.locations.find({"user_id": user_id, "ts": {"$gte": start, "$lt": end}},
+                                     {"_id": 0, "lat": 1, "lng": 1, "accuracy": 1, "ts": 1, "speed": 1, "battery": 1}
+                                     ).sort("ts", 1).to_list(20000)
+    duties = await db.field_duty.find({"user_id": user_id, "date": date}, {"_id": 0}).sort("started_at", 1).to_list(20)
+    visits = await db.field_visits.find({"user_id": user_id, "date": date}, {"_id": 0}).sort("at", 1).to_list(200)
+    stays = (await location_staypoints(user_id, date=date, admin=admin))["stay_points"]
+    return {"date": date, "points": points, "duties": duties, "visits": visits, "stay_points": stays,
+            "km": await _day_distance_km(user_id, start, end)}
+
+
+@api_router.get("/track/summary")
+async def track_summary(date_from: Optional[str] = None, date_to: Optional[str] = None,
+                        user_id: Optional[str] = None, admin=Depends(require_admin)):
+    """Day-by-day report per field user: duty hours, km, visits by outcome, orders, PIs."""
+    date_to = date_to or _ist_today()
+    date_from = date_from or (datetime.strptime(date_to, "%Y-%m-%d") - timedelta(days=6)).strftime("%Y-%m-%d")
+    users = await db.users.find({"role": "field_executive", **({"id": user_id} if user_id else {})},
+                                {"_id": 0, "id": 1, "name": 1}).to_list(50)
+    rows = []
+    d = datetime.strptime(date_from, "%Y-%m-%d")
+    last = datetime.strptime(date_to, "%Y-%m-%d")
+    if (last - d).days > 62:
+        raise HTTPException(status_code=400, detail="Pick at most 62 days")
+    now = datetime.now(timezone.utc)
+    while d <= last:
+        day = d.strftime("%Y-%m-%d")
+        start, end = _ist_day_bounds(day)
+        for u in users:
+            duties = await db.field_duty.find({"user_id": u["id"], "date": day}, {"_id": 0}).to_list(20)
+            mins = 0.0
+            for x in duties:
+                a = _parse_iso(x["started_at"])
+                b = _parse_iso(x["ended_at"]) if x.get("ended_at") else now
+                mins += max(0.0, (b - a).total_seconds() / 60)
+            visits = await db.field_visits.find({"user_id": u["id"], "date": day},
+                                                {"_id": 0, "outcome": 1, "purpose": 1}).to_list(500)
+            orders = await db.orders.find({"telecaller_id": u["id"], "created_at": {"$gte": start, "$lt": end}},
+                                          {"_id": 0, "grand_total": 1}).to_list(500)
+            pis = await db.proforma_invoices.count_documents({"created_by": u["id"], "created_at": {"$gte": start, "$lt": end}})
+            outcomes = {}
+            for v in visits:
+                outcomes[v.get("outcome") or "Other"] = outcomes.get(v.get("outcome") or "Other", 0) + 1
+            rows.append({"date": day, "user_id": u["id"], "name": u["name"],
+                         "first_start": min((x["started_at"] for x in duties), default=None),
+                         "last_end": max((x.get("ended_at") or "" for x in duties), default=None) or None,
+                         "on_duty_now": any(not x.get("ended_at") for x in duties),
+                         "duty_hours": round(mins / 60, 1), "km": await _day_distance_km(u["id"], start, end),
+                         "visits": len(visits), "outcomes": outcomes, "orders": len(orders),
+                         "order_value": round(sum(o.get("grand_total") or 0 for o in orders), 2), "pis": pis})
+        d += timedelta(days=1)
+    return {"date_from": date_from, "date_to": date_to, "rows": rows}
+
+
+@api_router.get("/track/visits")
+async def track_visits(date_from: Optional[str] = None, date_to: Optional[str] = None,
+                       user_id: Optional[str] = None, admin=Depends(require_admin)):
+    date_to = date_to or _ist_today()
+    date_from = date_from or date_to
+    q = {"date": {"$gte": date_from, "$lte": date_to}}
+    if user_id:
+        q["user_id"] = user_id
+    return await db.field_visits.find(q, {"_id": 0}).sort("at", -1).to_list(2000)
 
 
 # ════════════════════════════════════════════════════════════════════════════

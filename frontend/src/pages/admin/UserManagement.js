@@ -221,7 +221,7 @@ export default function UserManagement() {
                   <SelectItem value="packaging">Packaging</SelectItem>
                   <SelectItem value="dispatch">Dispatch</SelectItem>
                   <SelectItem value="accounts">Accounts</SelectItem>
-                  <SelectItem value="field_executive">Field Executive (Location only)</SelectItem>
+                  <SelectItem value="field_executive">Field Sales (own orders, visits, tracking)</SelectItem>
                   <SelectItem value="media">Media (Stickers only)</SelectItem>
                 </SelectContent>
               </Select>

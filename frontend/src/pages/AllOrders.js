@@ -366,7 +366,7 @@ const [viewAll, setViewAll] = useState(sp.get("viewAll") === "true");
                 </SelectContent>
               </Select>
             )}
-            {user?.role === "telecaller" && (
+            {user?.role === "telecaller" && !user?.is_field && (
               <div className="flex items-center gap-2">
                 <Checkbox id="viewAllOrders" checked={viewAll} onCheckedChange={setViewAll} data-testid="view-all-toggle" />
                 <Label htmlFor="viewAllOrders" className="cursor-pointer text-sm whitespace-nowrap">Show All</Label>
