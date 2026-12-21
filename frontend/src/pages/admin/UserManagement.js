@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
-import { UserPlus, Edit, Trash2, Shield, Phone, Package, Truck, MapPin, Tag } from "lucide-react";
+import { UserPlus, Edit, Trash2, Shield, Phone, Package, Truck, MapPin, Tag, Lock, Unlock } from "lucide-react";
 
 const ROLE_ICONS = {
   admin: Shield,
@@ -39,7 +39,8 @@ export default function UserManagement() {
   const [editingUser, setEditingUser] = useState(null);
   const [form, setForm] = useState({ username: "", password: "", name: "", role: "telecaller" });
 
-  useEffect(() => { loadUsers(); }, []);
+  // refreshed every 30 s so a login lock shows up without reloading the page
+  useEffect(() => { loadUsers(); const t = setInterval(loadUsers, 30000); return () => clearInterval(t); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadUsers = async () => {
     try {
@@ -88,6 +89,14 @@ export default function UserManagement() {
     } catch { toast.error("Failed"); }
   };
 
+  const unlockLogin = async (u) => {
+    try {
+      await api.post(`/users/${u.id}/unlock-login`);
+      toast.success(`${u.name} can log in again`);
+      loadUsers();
+    } catch (e) { toast.error(e.response?.data?.detail || "Could not unlock"); }
+  };
+
   const deleteUser = async (u) => {
     if (!window.confirm(`Delete user "${u.name}"?`)) return;
     try {
@@ -125,7 +134,22 @@ export default function UserManagement() {
               <TableBody>
                 {users.map((u) => (
                   <TableRow key={u.id} data-testid={`user-row-${u.username}`}>
-                    <TableCell className="font-medium">{u.name}</TableCell>
+                    <TableCell className="font-medium">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {u.login_locked && (
+                          <span className="inline-flex items-center gap-1" data-testid={`user-locked-${u.username}`}>
+                            <Badge className="bg-red-100 text-red-700 border-red-200 text-[10px] gap-1"
+                              title={`${u.login_fails} wrong passwords - unlocks by itself at ${new Date(u.login_locked_until).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}`}>
+                              <Lock className="w-3 h-3" /> Locked
+                            </Badge>
+                            <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => unlockLogin(u)} data-testid={`user-unlock-${u.username}`}>
+                              <Unlock className="w-3 h-3 mr-1" /> Unlock
+                            </Button>
+                          </span>
+                        )}
+                        <span>{u.name}</span>
+                      </div>
+                    </TableCell>
                     <TableCell className="font-mono text-sm">{u.username}</TableCell>
                     <TableCell>
                       <Badge variant="secondary" className={`${ROLE_COLORS[u.role]} text-xs uppercase`}>

@@ -1114,7 +1114,36 @@ async def create_user(req: UserCreate, admin=Depends(require_admin)):
 @api_router.get("/users")
 async def list_users(admin=Depends(require_admin)):
     users = await db.users.find({}, {"_id": 0, "password_hash": 0}).to_list(500)
+    # Login lock (too many wrong passwords): shown on the Users page so an admin can lift it early.
+    since = datetime.now(timezone.utc) - timedelta(minutes=LOGIN_WINDOW_MIN)
+    fails = {}
+    async for r in db.security_log.aggregate([
+            {"$match": {"event": "login_failed", "at_dt": {"$gte": since}}},
+            {"$group": {"_id": "$username", "n": {"$sum": 1}, "last": {"$max": "$at_dt"}}}]):
+        fails[r["_id"]] = r
+    for u in users:
+        f = fails.get(u.get("username"))
+        if f and f["n"] >= LOGIN_MAX_FAILS:
+            last = f["last"] if f["last"].tzinfo else f["last"].replace(tzinfo=timezone.utc)
+            u["login_locked"] = True
+            u["login_fails"] = f["n"]
+            u["login_locked_until"] = (last + timedelta(minutes=LOGIN_WINDOW_MIN)).isoformat()
     return users
+
+
+@api_router.post("/users/{user_id}/unlock-login")
+async def unlock_user_login(user_id: str, admin=Depends(require_admin)):
+    """Lift a too-many-wrong-passwords lock now. The failed tries stay in the security log, marked cleared."""
+    target = await db.users.find_one({"id": user_id}, {"_id": 0, "username": 1})
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    uname = target.get("username") or ""
+    res = await db.security_log.update_many(
+        {"event": "login_failed", "username": {"$regex": f"^{re.escape(uname)}$", "$options": "i"}},
+        {"$set": {"event": "login_failed_cleared", "cleared_by": admin.get("username") or admin.get("name"),
+                  "cleared_at": datetime.now(timezone.utc).isoformat()}})
+    await _sec_log("login_unlocked", username=uname, by=admin.get("username") or admin.get("name"))
+    return {"ok": True, "cleared": res.modified_count}
 
 @api_router.put("/users/{user_id}")
 async def update_user(user_id: str, req: UserUpdate, admin=Depends(require_admin)):
