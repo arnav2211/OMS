@@ -19,6 +19,8 @@ import android.provider.Settings;
 import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -63,9 +65,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().setStatusBarColor(Color.parseColor("#065F46"));
         web = new WebView(this);
         setContentView(web);
+        fitSystemBars();
 
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -90,6 +92,35 @@ public class MainActivity extends Activity {
         if (Store.active(this) && LocationService.hasFine(this)) LocationService.start(this);
         JSONObject known = Updater.known(this);
         if (known != null) showUpdateGate(known);
+    }
+
+    /**
+     * Android 15+ draws apps under the status bar and keyboard (edge-to-edge).
+     * Pad the content so the OMS header sits below the status bar and the
+     * keyboard doesn't cover the field being typed in. White bars, dark icons.
+     */
+    private void fitSystemBars() {
+        View root = findViewById(android.R.id.content);
+        getWindow().getDecorView().setBackgroundColor(Color.WHITE);
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = getWindow().getInsetsController();
+            if (c != null) {
+                int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                c.setSystemBarsAppearance(light, light);
+            }
+        } else if (Build.VERSION.SDK_INT >= 23) {
+            getWindow().setStatusBarColor(Color.WHITE);
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
+        if (Build.VERSION.SDK_INT < 35) return;          // older Android keeps content out of the bars itself
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+            return WindowInsets.CONSUMED;
+        });
+        root.requestApplyInsets();
     }
 
     // ---------- forced update ----------

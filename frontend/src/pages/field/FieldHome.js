@@ -2,13 +2,12 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import api from "@/lib/api";
 import {
-  MapPin, Loader2, MapPinned, ClipboardPlus, FileText, UserPlus,
+  Loader2, MapPinned, ClipboardPlus, FileText, UserPlus,
   Phone, CheckCircle2, CalendarClock, Route, IndianRupee, AlertTriangle,
 } from "lucide-react";
 import { useFieldDuty, nativeApp, FIELD_APK_URL } from "@/pages/field/FieldDuty";
 import VisitForm from "@/pages/field/VisitForm";
 
-const fmtTime = (iso) => (iso ? new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" }) : "");
 const inr = (n) => `₹${Math.round(n || 0).toLocaleString("en-IN")}`;
 
 function Stat({ icon: Icon, label, value, tone }) {
@@ -23,7 +22,7 @@ function Stat({ icon: Icon, label, value, tone }) {
 
 export default function FieldHome() {
   const navigate = useNavigate();
-  const { me, refresh, gps, lastSent, queued } = useFieldDuty();
+  const { me, refresh, gps } = useFieldDuty();
   const native = nativeApp();
   const [visitFor, setVisitFor] = useState(null);
 
@@ -36,43 +35,25 @@ export default function FieldHome() {
 
   return (
     <div className="space-y-4" data-testid="field-home">
-      {/* Tracking card */}
-      <section className={`overflow-hidden rounded-2xl border shadow-sm ${ok ? "border-emerald-200 bg-gradient-to-br from-emerald-50 to-background dark:from-emerald-950/30" : "border-amber-200 bg-amber-50/60"}`} data-testid="tracking-card">
-        <div className="space-y-2 p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short" })}</p>
-              <p className="text-lg font-bold">{ok ? "Location sharing is ON" : gps === "waiting" || gps === "idle" ? "Getting your location…" : "Location is blocked"}</p>
-            </div>
-            <MapPin className={`h-8 w-8 ${ok ? "text-emerald-600" : "text-amber-500"}`} />
-          </div>
-          <p className="text-xs text-muted-foreground">
-            {ok && (lastSent ? `Last update ${fmtTime(lastSent.toISOString())}` : "Sharing")}
-            {queued > 0 && ` · ${queued} waiting for signal`}
-          </p>
-          {(gps === "denied" || gps === "error" || gps === "background") && (
-            <div className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
-              {native ? (
-                <span className="flex-1">
-                  {gps === "background" ? "Location is set to \"only while using the app\". Set it to \"Allow all the time\"."
-                    : gps === "error" ? "GPS is off. Turn on Location in the phone settings." : "Location permission is off for this app."}
-                  <button onClick={() => { try { native.fixPermissions(); } catch { /* old app */ } }}
-                    className="ml-1 font-semibold underline" data-testid="fix-location">Fix now</button>
-                </span>
-              ) : (
-                <span>Turn on GPS, then allow location for this site in the browser settings (lock icon next to the address).</span>
-              )}
-            </div>
-          )}
+      {/* Only shown when location sharing has a problem (the green light in the header says it's fine). */}
+      {(gps === "denied" || gps === "error" || gps === "background" || (!native && !ok)) && (
+        <div className="flex gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900" data-testid="tracking-problem">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
           {native ? (
-            <p className="text-[11px] text-muted-foreground">Location is shared by the CitSpray OMS app, also when the phone is locked. Sign out to stop.</p>
+            <span className="flex-1">
+              {gps === "background" ? "Location is set to \"only while using the app\". Set it to \"Allow all the time\"."
+                : gps === "error" ? "GPS is off. Turn on Location in the phone settings." : "Location permission is off for this app."}
+              <button onClick={() => { try { native.fixPermissions(); } catch { /* old app */ } }}
+                className="ml-1 font-semibold underline" data-testid="fix-location">Fix now</button>
+            </span>
           ) : (
-            <p className="text-[11px] text-muted-foreground">Keep this app open in the background. If the phone stays locked for long, updates may pause.{" "}
-              <a href={FIELD_APK_URL} className="font-semibold text-emerald-700 underline" data-testid="get-apk">Install the CitSpray OMS app</a> so it keeps working with the phone locked.</p>
+            <span className="flex-1">
+              {gps === "waiting" || gps === "idle" ? "Getting your location…" : "Turn on GPS, then allow location for this site in the browser settings."}{" "}
+              <a href={FIELD_APK_URL} className="font-semibold underline" data-testid="get-apk">Install the CitSpray OMS app</a> so it keeps working with the phone locked.
+            </span>
           )}
         </div>
-      </section>
+      )}
 
       {/* Today */}
       <section className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">

@@ -1,7 +1,7 @@
 {
-  "versionCode": 2,
-  "versionName": "1.1",
+  "versionCode": 3,
+  "versionName": "1.2",
   "url": "https://track.mangalamagro.in/field.apk",
-  "sha256": "c6efcba651715144310e6e926195fe4a08adbe32e0191fe4d4a5f2d6097382c5",
-  "notes": "New name CitSpray OMS and the OMS logo"
+  "sha256": "fbc57d08242e967daa4dab989d5b07e61b5d4f354afc2295be0ff2b0e477c7f3",
+  "notes": "Screen no longer goes under the status bar; small green light for location"
 }

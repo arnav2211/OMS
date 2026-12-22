@@ -17,20 +17,16 @@ const TABS = [
 export const FIELD_PATHS = [/^\/$/, /^\/visits$/, /^\/all-orders$/, /^\/proforma$/, /^\/customers$/,
   /^\/create-order$/, /^\/orders\/[^/]+(\/edit)?$/, /^\/pi\/[^/]+\/convert$/];
 
-function DutyPill() {
+/** Just a light: green = location is being shared, amber = a problem, grey = not sharing. */
+function DutyDot() {
   const { onDuty, gps } = useFieldDuty() || {};
-  if (!onDuty) {
-    return <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground" data-testid="duty-pill-off">
-      <span className="h-2 w-2 rounded-full bg-gray-400" /> Not sharing</span>;
-  }
   const bad = gps === "denied" || gps === "error" || gps === "background";
+  const state = !onDuty ? "off" : bad ? "bad" : "on";
+  const label = state === "on" ? "Location sharing is on" : state === "bad" ? "Location problem" : "Location not shared";
   return (
-    <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${bad ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"}`} data-testid="duty-pill-on">
-      <span className="relative flex h-2 w-2">
-        {!bad && <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-75" />}
-        <span className={`relative inline-flex h-2 w-2 rounded-full ${bad ? "bg-amber-500" : "bg-emerald-500"}`} />
-      </span>
-      {bad ? "Location off" : "Tracking ON"}
+    <span className="relative flex h-3 w-3" title={label} aria-label={label} role="img" data-testid={`duty-dot-${state}`}>
+      {state === "on" && <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-60" />}
+      <span className={`relative inline-flex h-3 w-3 rounded-full ${state === "on" ? "bg-emerald-500" : state === "bad" ? "bg-amber-500" : "bg-gray-400"}`} />
     </span>
   );
 }
@@ -52,7 +48,7 @@ function Shell({ children }) {
             <p className="text-sm font-bold">CitSpray Field</p>
             <p className="truncate text-[11px] text-muted-foreground">{user?.name}</p>
           </div>
-          <DutyPill />
+          <DutyDot />
           <button onClick={logout} className="rounded-lg p-2 text-muted-foreground hover:bg-muted" aria-label="Sign out" data-testid="field-logout">
             <LogOut className="h-4 w-4" />
           </button>
