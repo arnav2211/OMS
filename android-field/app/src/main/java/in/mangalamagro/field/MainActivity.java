@@ -150,7 +150,8 @@ public class MainActivity extends Activity {
         String notes = info.optString("notes", "");
         body.setText("A new version of CitSpray OMS (" + info.optString("versionName", "") + ") is ready. "
                 + "Update to keep using the app." + (notes.isEmpty() ? "" : "\n\nWhat's new: " + notes)
-                + "\n\nThis phone has version " + Updater.installedName(this) + ".");
+                + "\n\nThis phone has version " + Updater.installedName(this) + "."
+                + "\nLocation sharing keeps running during the update.");
         body.setTextSize(16);
         body.setTextColor(Color.DKGRAY);
         body.setGravity(Gravity.CENTER);

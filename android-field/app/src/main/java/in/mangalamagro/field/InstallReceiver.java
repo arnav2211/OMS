@@ -17,7 +17,11 @@ public class InstallReceiver extends BroadcastReceiver {
                 confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 try { c.startActivity(confirm); } catch (Exception ignored) { }
             }
-        } else if (status != PackageInstaller.STATUS_SUCCESS) {
+        } else if (status == PackageInstaller.STATUS_SUCCESS) {
+            // Updated: carry on sharing location straight away (also restarted by
+            // MY_PACKAGE_REPLACED in BootReceiver; starting twice is harmless).
+            if (Store.active(c)) LocationService.start(c);
+        } else {
             String msg = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
             Toast.makeText(c, "Update failed" + (msg != null ? ": " + msg : "") + ". Tap Update again.", Toast.LENGTH_LONG).show();
             Intent back = new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
