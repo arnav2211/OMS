@@ -31,6 +31,8 @@ export function AuthProvider({ children }) {
   }, []);
 
   const logout = useCallback(() => {
+    // Mangalam Field Android app: stop the background location service.
+    try { window.MangalamNative?.stopTracking(); } catch { /* not in the app */ }
     localStorage.removeItem("token");
     localStorage.removeItem("user");
     setUser(null);

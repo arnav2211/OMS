@@ -1,0 +1,375 @@
+package in.mangalamagro.field;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.location.LocationManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Message;
+import android.os.PowerManager;
+import android.provider.MediaStore;
+import android.provider.Settings;
+import android.util.Base64;
+import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * The OMS field sales app in a WebView, plus the native location service.
+ * The web app calls window.MangalamNative.startTracking(token, apiBase) after
+ * the location notice is accepted and stopTracking() on sign-out.
+ */
+public class MainActivity extends Activity {
+    static final String HOME = "https://oms.mangalamagro.in/";
+    static final String HOST = "oms.mangalamagro.in";
+
+    private static final int REQ_FINE = 1, REQ_BG = 2, REQ_NOTIF = 3, REQ_FILE = 10;
+
+    private WebView web;
+    private volatile String currentHost = HOST;
+    private ValueCallback<Uri[]> fileCallback;
+    private Uri cameraUri;
+    private boolean askedBattery;
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        getWindow().setStatusBarColor(Color.parseColor("#065F46"));
+        web = new WebView(this);
+        setContentView(web);
+
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setGeolocationEnabled(true);
+        s.setSupportMultipleWindows(true);
+        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        s.setUserAgentString(s.getUserAgentString() + " MangalamField/1.0");
+        CookieManager.getInstance().setAcceptCookie(true);
+
+        web.addJavascriptInterface(new Bridge(), "MangalamNative");
+        web.setWebViewClient(new Client());
+        web.setWebChromeClient(new Chrome());
+        web.setDownloadListener((url, ua, cd, mime, len) -> openOutside(Uri.parse(url)));
+
+        if (saved != null) web.restoreState(saved);
+        else web.loadUrl(HOME);
+
+        // Already logged in from before: make sure sharing is running.
+        if (Store.active(this) && LocationService.hasFine(this)) LocationService.start(this);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) { super.onSaveInstanceState(out); web.saveState(out); }
+
+    @Override
+    public void onBackPressed() {
+        if (web.canGoBack()) web.goBack(); else moveTaskToBack(true);   // keep running, don't close
+    }
+
+    // ---------- the bridge the web app talks to ----------
+    private class Bridge {
+        private boolean ours() { return HOST.equals(currentHost); }
+
+        @JavascriptInterface
+        public void startTracking(String token, String apiBase) {
+            if (!ours() || token == null || token.isEmpty() || apiBase == null || !apiBase.startsWith("https://")) return;
+            Store.setSession(MainActivity.this, token, apiBase);
+            runOnUiThread(() -> askPermissions(false));
+        }
+
+        @JavascriptInterface
+        public void stopTracking() {
+            if (!ours()) return;
+            Store.clearSession(MainActivity.this);
+            LocationService.stop(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void fixPermissions() {
+            if (!ours()) return;
+            runOnUiThread(() -> askPermissions(true));
+        }
+
+        @JavascriptInterface
+        public String status() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("running", LocationService.running);
+                o.put("permission", permissionState());
+                long t = Store.lastSentAt(MainActivity.this);
+                if (t > 0) o.put("lastSentAt", t);
+                o.put("queued", Store.queue(MainActivity.this).length());
+                o.put("version", BuildConfigVersion.NAME);
+            } catch (Exception ignored) { }
+            return o.toString();
+        }
+
+        /** A file the web app built in the page (blob:), e.g. an invoice PDF. */
+        @JavascriptInterface
+        public void saveFile(String base64, String name, String mime) {
+            if (!ours()) return;
+            runOnUiThread(() -> saveDownload(base64, name, mime));
+        }
+    }
+
+    private String permissionState() {
+        if (!LocationService.hasFine(this)) return "denied";
+        LocationManager lm = (LocationManager) getSystemService(LOCATION_SERVICE);
+        boolean on = lm != null && (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
+                || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER));
+        if (!on) return "gps_off";
+        if (Build.VERSION.SDK_INT >= 29 && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) return "foreground";
+        return "ok";
+    }
+
+    // ---------- permissions: location -> all the time -> notifications -> battery ----------
+    private void askPermissions(boolean userAsked) {
+        if (!Store.active(this)) return;
+        if (!LocationService.hasFine(this)) {
+            if (userAsked && Build.VERSION.SDK_INT >= 23
+                    && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)
+                    && wasAsked("fine")) {
+                openAppSettings("Allow Location for Mangalam Field, choose \"Allow all the time\".");
+                return;
+            }
+            markAsked("fine");
+            requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_FINE);
+            return;
+        }
+        LocationService.start(this);
+        if ("gps_off".equals(permissionState())) {
+            new AlertDialog.Builder(this).setTitle("Turn on Location")
+                    .setMessage("Location (GPS) is off on this phone. Turn it on to share your location.")
+                    .setPositiveButton("Open settings", (d, w) -> startSafe(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)))
+                    .setNegativeButton("Later", null).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 29 && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            new AlertDialog.Builder(this).setTitle("Allow all the time")
+                    .setMessage("So your location is shared also when the phone is locked, choose \"Allow all the time\" on the next screen.")
+                    .setCancelable(false)
+                    .setPositiveButton("Continue", (d, w) -> requestPermissions(
+                            new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, REQ_BG))
+                    .show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED && !wasAsked("notif")) {
+            markAsked("notif");
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+            return;
+        }
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName()) && (userAsked || !askedBattery)) {
+            askedBattery = true;
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName()));
+            startSafe(i);
+        }
+    }
+
+    private boolean wasAsked(String k) { return getPreferences(MODE_PRIVATE).getBoolean("asked_" + k, false); }
+    private void markAsked(String k) { getPreferences(MODE_PRIVATE).edit().putBoolean("asked_" + k, true).apply(); }
+
+    private void openAppSettings(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        startSafe(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(code, perms, res);
+        if (code == REQ_FINE && !LocationService.hasFine(this)) {
+            Toast.makeText(this, "Location is needed for this work phone.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (code == REQ_BG && Build.VERSION.SDK_INT >= 29 && checkSelfPermission(
+                Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            openAppSettings("Tap Permissions > Location > \"Allow all the time\".");
+            return;
+        }
+        askPermissions(false);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (Store.active(this) && LocationService.hasFine(this)) LocationService.start(this);
+    }
+
+    // ---------- WebView plumbing ----------
+    private class Client extends WebViewClient {
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+            Uri u = r.getUrl();
+            if ("https".equals(u.getScheme()) && HOST.equals(u.getHost())) return false;
+            openOutside(u);
+            return true;
+        }
+
+        @Override
+        public void doUpdateVisitedHistory(WebView v, String url, boolean reload) {
+            currentHost = Uri.parse(url).getHost();
+        }
+
+        @Override
+        public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
+            currentHost = Uri.parse(url).getHost();
+        }
+
+        @Override
+        public void onPageFinished(WebView v, String url) {
+            // Files the page builds itself (blob: links with download=...) go to Downloads.
+            v.evaluateJavascript("(function(){if(window.__mfDl)return;window.__mfDl=1;"
+                    + "var rv=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){rv.call(URL,u)},60000)};"
+                    + "document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a'):null;"
+                    + "if(!a||!a.href||a.href.indexOf('blob:')!==0)return;e.preventDefault();"
+                    + "var name=a.getAttribute('download')||'file';fetch(a.href).then(function(r){return r.blob()}).then(function(b){"
+                    + "var fr=new FileReader();fr.onload=function(){var s=String(fr.result);"
+                    + "MangalamNative.saveFile(s.substring(s.indexOf(',')+1),name,b.type||'application/octet-stream')};fr.readAsDataURL(b)})},true);"
+                    + "})();", null);
+        }
+    }
+
+    private class Chrome extends WebChromeClient {
+        @Override
+        public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback cb) {
+            cb.invoke(origin, HOST.equals(Uri.parse(origin).getHost()) && LocationService.hasFine(MainActivity.this), false);
+        }
+
+        /** window.open(...): PDFs, WhatsApp links etc. open in the right app. */
+        @Override
+        public boolean onCreateWindow(WebView v, boolean dialog, boolean gesture, Message msg) {
+            WebView tmp = new WebView(MainActivity.this);
+            tmp.setWebViewClient(new WebViewClient() {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView t, WebResourceRequest r) {
+                    openOutside(r.getUrl());
+                    t.destroy();
+                    return true;
+                }
+            });
+            ((WebView.WebViewTransport) msg.obj).setWebView(tmp);
+            msg.sendToTarget();
+            return true;
+        }
+
+        @Override
+        public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams params) {
+            if (fileCallback != null) fileCallback.onReceiveValue(null);
+            fileCallback = cb;
+            Intent pick = params.createIntent();
+            if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            List<Intent> extra = new ArrayList<>();
+            cameraUri = null;
+            boolean images = false;
+            for (String t : params.getAcceptTypes()) if (t == null || t.isEmpty() || t.startsWith("image")) images = true;
+            if (images && Build.VERSION.SDK_INT >= 29) {
+                try {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Images.Media.DISPLAY_NAME, "visit_" + System.currentTimeMillis() + ".jpg");
+                    cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                    cameraUri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                    Intent cam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                    cam.putExtra(MediaStore.EXTRA_OUTPUT, cameraUri);
+                    cam.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    extra.add(cam);
+                } catch (Exception ignored) { cameraUri = null; }
+            }
+            Intent chooser = Intent.createChooser(pick, "Add photo");
+            if (!extra.isEmpty()) chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, extra.toArray(new Intent[0]));
+            try {
+                startActivityForResult(chooser, REQ_FILE);
+            } catch (ActivityNotFoundException e) {
+                fileCallback = null;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code != REQ_FILE || fileCallback == null) return;
+        Uri[] out = null;
+        if (result == RESULT_OK) {
+            if (data != null && data.getClipData() != null) {
+                out = new Uri[data.getClipData().getItemCount()];
+                for (int i = 0; i < out.length; i++) out[i] = data.getClipData().getItemAt(i).getUri();
+            } else if (data != null && data.getData() != null) {
+                out = new Uri[]{data.getData()};
+            } else if (cameraUri != null) {
+                out = new Uri[]{cameraUri};
+            }
+        } else if (cameraUri != null) {
+            try { getContentResolver().delete(cameraUri, null, null); } catch (Exception ignored) { }
+        }
+        fileCallback.onReceiveValue(out);
+        fileCallback = null;
+    }
+
+    private void saveDownload(String base64, String name, String mime) {
+        try {
+            byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+            if (Build.VERSION.SDK_INT < 29) {
+                Toast.makeText(this, "Downloads need Android 10 or newer on this app.", Toast.LENGTH_LONG).show();
+                return;
+            }
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new IllegalStateException("no uri");
+            try (OutputStream o = getContentResolver().openOutputStream(uri)) { o.write(bytes); }
+            Toast.makeText(this, "Saved to Downloads: " + name, Toast.LENGTH_SHORT).show();
+            Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startSafe(view);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not save the file", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void openOutside(Uri u) {
+        startSafe(new Intent(Intent.ACTION_VIEW, u).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+    }
+
+    private void startSafe(Intent i) {
+        try { startActivity(i); } catch (Exception e) {
+            Toast.makeText(this, "No app found to open this", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (web != null) { web.removeJavascriptInterface("MangalamNative"); web.destroy(); }
+        super.onDestroy();
+    }
+}

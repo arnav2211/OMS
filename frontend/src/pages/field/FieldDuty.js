@@ -40,6 +40,16 @@ export function getFix(timeout = 15000) {
   });
 }
 
+/** The Mangalam Field Android app (WebView) exposes this; it tracks from a
+ *  foreground service, so location keeps flowing with the phone locked. */
+export function nativeApp() {
+  return typeof window !== "undefined" && window.MangalamNative ? window.MangalamNative : null;
+}
+function nativeStatus() {
+  try { return JSON.parse(nativeApp().status()); } catch { return null; }
+}
+export const FIELD_APK_URL = "https://track.mangalamagro.in/field.apk";
+
 export function FieldDutyProvider({ children }) {
   const [me, setMe] = useState(null);
   const [gps, setGps] = useState("idle");        // idle | waiting | on | denied | error
@@ -109,8 +119,35 @@ export function FieldDutyProvider({ children }) {
     }
   }, [flush, refresh]);
 
+  // Inside the Android app: the phone's own service shares the location (also
+  // when the screen is off); the page only shows its status.
+  const meLoaded = !!me;
+  useEffect(() => {
+    const native = nativeApp();
+    if (!native) return undefined;
+    if (!onDuty) {
+      if (meLoaded) { try { native.stopTracking(); } catch { /* old app */ } }
+      return undefined;
+    }
+    const base = new URL(api.defaults.baseURL, window.location.href).href.replace(/\/$/, "");
+    try { native.startTracking(localStorage.getItem("token") || "", base); } catch { /* old app */ }
+    flush();
+    const poll = () => {
+      const s = nativeStatus();
+      if (!s) return;
+      setGps(s.permission === "denied" ? "denied" : s.permission === "foreground" ? "background"
+        : s.permission === "gps_off" ? "error" : s.running ? "on" : "waiting");
+      if (s.lastSentAt) setLastSent(new Date(s.lastSentAt));
+      setQueued(s.queued || 0);
+    };
+    poll();
+    const t = setInterval(poll, 10000);
+    return () => clearInterval(t);
+  }, [onDuty, meLoaded, flush]);
+
   // Share location the whole time he is logged in (after the notice).
   useEffect(() => {
+    if (nativeApp()) return undefined;      // the Android app does it
     if (!onDuty) { setGps("idle"); return undefined; }
     if (!("geolocation" in navigator)) { setGps("error"); return undefined; }
     setGps("waiting");

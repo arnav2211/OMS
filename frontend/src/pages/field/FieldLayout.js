@@ -23,7 +23,7 @@ function DutyPill() {
     return <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground" data-testid="duty-pill-off">
       <span className="h-2 w-2 rounded-full bg-gray-400" /> Not sharing</span>;
   }
-  const bad = gps === "denied" || gps === "error";
+  const bad = gps === "denied" || gps === "error" || gps === "background";
   return (
     <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${bad ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"}`} data-testid="duty-pill-on">
       <span className="relative flex h-2 w-2">

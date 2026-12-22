@@ -5,7 +5,7 @@ import {
   MapPin, Loader2, MapPinned, ClipboardPlus, FileText, UserPlus,
   Phone, CheckCircle2, CalendarClock, Route, IndianRupee, AlertTriangle,
 } from "lucide-react";
-import { useFieldDuty } from "@/pages/field/FieldDuty";
+import { useFieldDuty, nativeApp, FIELD_APK_URL } from "@/pages/field/FieldDuty";
 import VisitForm from "@/pages/field/VisitForm";
 
 const fmtTime = (iso) => (iso ? new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" }) : "");
@@ -24,6 +24,7 @@ function Stat({ icon: Icon, label, value, tone }) {
 export default function FieldHome() {
   const navigate = useNavigate();
   const { me, refresh, gps, lastSent, queued } = useFieldDuty();
+  const native = nativeApp();
   const [visitFor, setVisitFor] = useState(null);
 
   if (!me) return <div className="flex h-60 items-center justify-center text-muted-foreground"><Loader2 className="h-6 w-6 animate-spin" /></div>;
@@ -49,13 +50,27 @@ export default function FieldHome() {
             {ok && (lastSent ? `Last update ${fmtTime(lastSent.toISOString())}` : "Sharing")}
             {queued > 0 && ` · ${queued} waiting for signal`}
           </p>
-          {(gps === "denied" || gps === "error") && (
+          {(gps === "denied" || gps === "error" || gps === "background") && (
             <div className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>Turn on GPS, then allow location for this site in the browser settings (lock icon next to the address).</span>
+              {native ? (
+                <span className="flex-1">
+                  {gps === "background" ? "Location is set to \"only while using the app\". Set it to \"Allow all the time\"."
+                    : gps === "error" ? "GPS is off. Turn on Location in the phone settings." : "Location permission is off for this app."}
+                  <button onClick={() => { try { native.fixPermissions(); } catch { /* old app */ } }}
+                    className="ml-1 font-semibold underline" data-testid="fix-location">Fix now</button>
+                </span>
+              ) : (
+                <span>Turn on GPS, then allow location for this site in the browser settings (lock icon next to the address).</span>
+              )}
             </div>
           )}
-          <p className="text-[11px] text-muted-foreground">Keep this app open in the background. If the phone stays locked for long, updates may pause until you open it again.</p>
+          {native ? (
+            <p className="text-[11px] text-muted-foreground">Location is shared by the Mangalam Field app, also when the phone is locked. Sign out to stop.</p>
+          ) : (
+            <p className="text-[11px] text-muted-foreground">Keep this app open in the background. If the phone stays locked for long, updates may pause.{" "}
+              <a href={FIELD_APK_URL} className="font-semibold text-emerald-700 underline" data-testid="get-apk">Install the Mangalam Field app</a> so it keeps working with the phone locked.</p>
+          )}
         </div>
       </section>
 
