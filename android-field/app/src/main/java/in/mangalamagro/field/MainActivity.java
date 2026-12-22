@@ -17,7 +17,11 @@ import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
+import android.view.Gravity;
 import android.view.View;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.webkit.CookieManager;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
@@ -51,6 +55,10 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileCallback;
     private Uri cameraUri;
     private boolean askedBattery;
+    private boolean gated;            // blocked until the app is updated
+    private Button updateBtn;
+    private TextView updateStatus;
+    private JSONObject updateInfo;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -80,13 +88,99 @@ public class MainActivity extends Activity {
 
         // Already logged in from before: make sure sharing is running.
         if (Store.active(this) && LocationService.hasFine(this)) LocationService.start(this);
+        JSONObject known = Updater.known(this);
+        if (known != null) showUpdateGate(known);
+    }
+
+    // ---------- forced update ----------
+    private void checkForUpdate() {
+        new Thread(() -> {
+            JSONObject need = Updater.check(this);
+            if (need != null) runOnUiThread(() -> showUpdateGate(need));
+        }).start();
+    }
+
+    private void showUpdateGate(JSONObject info) {
+        updateInfo = info;
+        if (gated) return;
+        gated = true;
+        int pad = (int) (24 * getResources().getDisplayMetrics().density);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setPadding(pad, pad, pad, pad);
+        box.setBackgroundColor(Color.WHITE);
+        TextView title = new TextView(this);
+        title.setText("Update required");
+        title.setTextSize(24);
+        title.setTextColor(Color.parseColor("#065F46"));
+        title.setGravity(Gravity.CENTER);
+        TextView body = new TextView(this);
+        String notes = info.optString("notes", "");
+        body.setText("A new version of Mangalam Field (" + info.optString("versionName", "") + ") is ready. "
+                + "Update to keep using the app." + (notes.isEmpty() ? "" : "\n\nWhat's new: " + notes)
+                + "\n\nThis phone has version " + Updater.installedName(this) + ".");
+        body.setTextSize(16);
+        body.setTextColor(Color.DKGRAY);
+        body.setGravity(Gravity.CENTER);
+        body.setPadding(0, pad / 2, 0, pad);
+        updateBtn = new Button(this);
+        updateBtn.setText("Update now");
+        updateBtn.setOnClickListener(v -> startUpdate());
+        updateStatus = new TextView(this);
+        updateStatus.setGravity(Gravity.CENTER);
+        updateStatus.setPadding(0, pad / 2, 0, 0);
+        updateStatus.setTextColor(Color.GRAY);
+        box.addView(title);
+        box.addView(body);
+        box.addView(updateBtn);
+        box.addView(updateStatus);
+        setContentView(box);           // the WebView stays alive behind it; tracking keeps running
+    }
+
+    private void startUpdate() {
+        if (updateInfo == null) return;
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this).setTitle("Allow updates")
+                    .setMessage("On the next screen turn ON \"Allow from this source\", then come back and tap Update now.")
+                    .setPositiveButton("Open settings", (d, w) -> startSafe(new Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()))))
+                    .show();
+            return;
+        }
+        updateBtn.setEnabled(false);
+        updateStatus.setText("Downloading…");
+        final JSONObject info = updateInfo;
+        new Thread(() -> {
+            try {
+                Updater.downloadAndInstall(this, info, pct -> runOnUiThread(() ->
+                        updateStatus.setText(pct >= 0 ? "Downloading… " + pct + "%" : "Downloading…")));
+                runOnUiThread(() -> updateStatus.setText("Installing… tap Update when Android asks."));
+                // If the install screen is dismissed, let him try again.
+                updateBtn.postDelayed(() -> updateBtn.setEnabled(true), 8000);
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    updateStatus.setText("Could not download the update: " + e.getMessage() + ". Check internet and try again.");
+                    updateBtn.setEnabled(true);
+                });
+            }
+        }).start();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent.getBooleanExtra("update_failed", false) && updateBtn != null) {
+            updateBtn.setEnabled(true);
+            updateStatus.setText("Update did not finish. Tap Update now to try again.");
+        }
     }
 
     @Override protected void onSaveInstanceState(Bundle out) { super.onSaveInstanceState(out); web.saveState(out); }
 
     @Override
     public void onBackPressed() {
-        if (web.canGoBack()) web.goBack(); else moveTaskToBack(true);   // keep running, don't close
+        if (gated || !web.canGoBack()) moveTaskToBack(true); else web.goBack();   // keep running, don't close
     }
 
     // ---------- the bridge the web app talks to ----------
@@ -122,7 +216,7 @@ public class MainActivity extends Activity {
                 long t = Store.lastSentAt(MainActivity.this);
                 if (t > 0) o.put("lastSentAt", t);
                 o.put("queued", Store.queue(MainActivity.this).length());
-                o.put("version", BuildConfigVersion.NAME);
+                o.put("version", Updater.installedName(MainActivity.this));
             } catch (Exception ignored) { }
             return o.toString();
         }
@@ -220,6 +314,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        checkForUpdate();
         if (Store.active(this) && LocationService.hasFine(this)) LocationService.start(this);
     }
 
