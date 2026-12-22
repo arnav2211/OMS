@@ -13,7 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { Search, RefreshCw, Printer, PackageCheck, FileSpreadsheet } from "lucide-react";
+import { Search, RefreshCw, Printer, PackageCheck, FileSpreadsheet, Plus } from "lucide-react";
 import DTDCExportDialog from "@/components/DTDCExportDialog";
 import CourierStatusDialog from "@/components/CourierStatusDialog";
 import { supportsLiveTracking } from "@/lib/courierTracking";
@@ -223,6 +223,11 @@ const [viewAll, setViewAll] = useState(sp.get("viewAll") === "true");
       <div className="flex items-center justify-between flex-wrap gap-3">
         <h1 className="text-xl sm:text-2xl font-bold tracking-tight">All Orders</h1>
         <div className="flex items-center gap-2">
+          {(user?.role === "admin" || user?.role === "telecaller") && (
+            <Button asChild className="rounded-lg" data-testid="create-order-btn">
+              <Link to="/create-order"><Plus className="w-4 h-4 mr-2" /> New Order</Link>
+            </Button>
+          )}
           {canPrintAddresses && selectedOrders.size > 0 && (
             <Button variant="default" size="sm" onClick={openPrintDialog} disabled={printLoading} data-testid="print-addresses-btn">
               <Printer className="w-4 h-4 mr-1" />
