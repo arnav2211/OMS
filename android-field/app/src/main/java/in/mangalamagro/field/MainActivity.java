@@ -117,7 +117,7 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         TextView body = new TextView(this);
         String notes = info.optString("notes", "");
-        body.setText("A new version of Mangalam Field (" + info.optString("versionName", "") + ") is ready. "
+        body.setText("A new version of CitSpray OMS (" + info.optString("versionName", "") + ") is ready. "
                 + "Update to keep using the app." + (notes.isEmpty() ? "" : "\n\nWhat's new: " + notes)
                 + "\n\nThis phone has version " + Updater.installedName(this) + ".");
         body.setTextSize(16);
@@ -247,7 +247,7 @@ public class MainActivity extends Activity {
             if (userAsked && Build.VERSION.SDK_INT >= 23
                     && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)
                     && wasAsked("fine")) {
-                openAppSettings("Allow Location for Mangalam Field, choose \"Allow all the time\".");
+                openAppSettings("Allow Location for CitSpray OMS, choose \"Allow all the time\".");
                 return;
             }
             markAsked("fine");

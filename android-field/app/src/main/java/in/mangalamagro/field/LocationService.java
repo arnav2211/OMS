@@ -238,7 +238,7 @@ public class LocationService extends Service implements LocationListener {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null) {
             NotificationChannel ch = new NotificationChannel(CHANNEL, "Location sharing", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("Shown while your location is shared with Mangalam Agro");
+            ch.setDescription("Shown while your location is shared with CitSpray");
             ch.setShowBadge(false);
             nm.createNotificationChannel(ch);
         }
@@ -249,7 +249,7 @@ public class LocationService extends Service implements LocationListener {
                 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
         return b.setSmallIcon(R.drawable.ic_stat_pin)
                 .setContentTitle("Location sharing is ON")
-                .setContentText("Mangalam Agro work phone · sign out in the app to stop")
+                .setContentText("CitSpray OMS · sign out in the app to stop")
                 .setOngoing(true)
                 .setContentIntent(open)
                 .build();

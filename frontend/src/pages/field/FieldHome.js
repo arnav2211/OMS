@@ -66,10 +66,10 @@ export default function FieldHome() {
             </div>
           )}
           {native ? (
-            <p className="text-[11px] text-muted-foreground">Location is shared by the Mangalam Field app, also when the phone is locked. Sign out to stop.</p>
+            <p className="text-[11px] text-muted-foreground">Location is shared by the CitSpray OMS app, also when the phone is locked. Sign out to stop.</p>
           ) : (
             <p className="text-[11px] text-muted-foreground">Keep this app open in the background. If the phone stays locked for long, updates may pause.{" "}
-              <a href={FIELD_APK_URL} className="font-semibold text-emerald-700 underline" data-testid="get-apk">Install the Mangalam Field app</a> so it keeps working with the phone locked.</p>
+              <a href={FIELD_APK_URL} className="font-semibold text-emerald-700 underline" data-testid="get-apk">Install the CitSpray OMS app</a> so it keeps working with the phone locked.</p>
           )}
         </div>
       </section>
