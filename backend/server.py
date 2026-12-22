@@ -17983,7 +17983,7 @@ def _stock_on() -> bool:
     return STOCK_LINK_ENABLED and _stock_configured()
 
 
-async def _stock_call(method: str, path: str, *, json_body=None, params=None):
+async def _stock_call(method: str, path: str, *, json_body=None, params=None, headers=None):
     """Call the stock app over localhost with the shared internal key — no login,
     no user account. The stock app still runs its own take/undo rules.
     Raises 503 when the link is off and 502 when the stock app is unreachable."""
@@ -17992,7 +17992,8 @@ async def _stock_call(method: str, path: str, *, json_body=None, params=None):
     try:
         async with httpx.AsyncClient(timeout=25) as c:
             r = await c.request(method, f"{STOCK_API_URL}{path}",
-                                headers={"X-OMS-Key": STOCK_INTERNAL_KEY}, json=json_body, params=params)
+                                headers={"X-OMS-Key": STOCK_INTERNAL_KEY, **(headers or {})},
+                                json=json_body, params=params)
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="The stock app could not be reached. Try again in a moment.")
     return r
@@ -18054,7 +18055,8 @@ async def stock_health(user=Depends(get_current_user)):
         return {"enabled": False, "configured": False}
     can_manage = user["role"] == "admin" or await _packaging_formulas_on()
     return {"enabled": _stock_on(), "configured": _stock_configured(), "can_manage": can_manage,
-            "can_undo": user["role"] == "admin", "units": list(STOCK_UNITS)}
+            "can_undo": user["role"] == "admin", "units": list(STOCK_UNITS),
+            "flow_v2": await _flow_v2_on(), "is_admin": user["role"] == "admin"}
 
 
 @api_router.get("/stock/scan/{code:path}")
@@ -18072,6 +18074,9 @@ async def stock_scan(code: str, user=Depends(get_current_user)):
     out = _clean_can(can)
     out["recent"] = (can.get("recent") or [])[:5]
     out["available"] = bool(can.get("active") and can.get("status") == "in_stock")
+    out["home"] = can.get("home")
+    of = can.get("open_first")   # "use the open can first" (stock app rule)
+    out["open_first"] = {k: of.get(k) for k in ("tag", "location", "qty", "base_unit")} if of else None
     return out
 
 
@@ -18113,7 +18118,8 @@ async def _stock_relearn(catalog):
             if (it.get("formulation") or "").strip():
                 lines.append((it.get("product_name") or "", it["formulation"]))
     try:
-        learned = await asyncio.to_thread(stock_match.learn, lines, catalog)
+        taught = await _taught_words()
+        learned = await asyncio.to_thread(stock_match.learn, lines, catalog, taught)
         _stock_cache.update(learned=learned, learned_at=time.time())
     finally:
         _stock_cache["relearning"] = False
@@ -18371,6 +18377,373 @@ async def order_stock_takes(order_id: str, user=Depends(get_current_user)):
     except HTTPException:
         pass
     return {"lines": []}
+
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# STOCK ORDER FLOW v2 — formulation chips, taught words, packer recipe card
+# ════════════════════════════════════════════════════════════════════════════
+# Admin types the shorthand as always; chips show what each piece means.
+# Packers take cans out / keep them back inside the order, in the name of the
+# person on the work timer (or their PIN). Everything here is behind one switch:
+# settings.global.stock_flow_v2 (admin toggles it on the order page). Off = the
+# old "Stock cans" box exactly as before. The stock app keeps its own order
+# picking too, as a fallback when the OMS is down.
+
+async def _flow_v2_on() -> bool:
+    st = await db.settings.find_one({"_id": "global"}, {"_id": 0, "stock_flow_v2": 1}) or {}
+    return bool(st.get("stock_flow_v2"))
+
+
+class StockFlowToggle(BaseModel):
+    on: bool
+
+
+@api_router.put("/stock/flow")
+async def stock_flow_toggle(req: StockFlowToggle, admin=Depends(require_admin)):
+    await db.settings.update_one({"_id": "global"}, {"$set": {"stock_flow_v2": bool(req.on)}}, upsert=True)
+    return {"on": bool(req.on)}
+
+
+_taught_cache = {"at": 0.0, "map": None}
+
+
+async def _taught_words(force: bool = False) -> dict:
+    """{word_key: {"item_name", "supplier_code"} | {"none": True}} taught by admin."""
+    if not force and _taught_cache["map"] is not None and time.time() - _taught_cache["at"] < 30:
+        return _taught_cache["map"]
+    m = {}
+    async for w in db.formulation_words.find({}, {"_id": 0}):
+        m[w["word"]] = {"item_name": w.get("item_name"), "supplier_code": w.get("supplier_code"),
+                        "none": bool(w.get("none"))}
+    _taught_cache.update(at=time.time(), map=m)
+    return m
+
+
+class TeachWord(BaseModel):
+    word: str
+    item_name: Optional[str] = None
+    supplier_code: Optional[str] = None
+    none: bool = False          # "not in the stock app yet"
+
+
+@api_router.get("/stock/words")
+async def stock_words(admin=Depends(require_admin)):
+    return await db.formulation_words.find({}, {"_id": 0}).sort("word", 1).to_list(2000)
+
+
+@api_router.post("/stock/words")
+async def stock_teach_word(req: TeachWord, admin=Depends(require_admin)):
+    word = stock_match.word_key(req.word or "")
+    if not word:
+        raise HTTPException(status_code=400, detail="Nothing to teach.")
+    if not req.none and not (req.item_name or "").strip():
+        raise HTTPException(status_code=400, detail="Choose the oil, or tick 'Not in stock app yet'.")
+    doc = {"word": word, "item_name": None if req.none else req.item_name.strip(),
+           "supplier_code": None if req.none else ((req.supplier_code or "").strip() or None),
+           "none": bool(req.none), "by": admin.get("name", ""), "at": datetime.now(timezone.utc).isoformat()}
+    await db.formulation_words.update_one({"word": word}, {"$set": doc}, upsert=True)
+    await _taught_words(force=True)
+    _stock_cache["learned"] = None          # relearn with the new word next time
+    return doc
+
+
+@api_router.delete("/stock/words/{word}")
+async def stock_forget_word(word: str, admin=Depends(require_admin)):
+    await db.formulation_words.delete_one({"word": stock_match.word_key(word)})
+    await _taught_words(force=True)
+    return {"ok": True}
+
+
+_items_cache = {"at": 0.0, "rows": None}
+
+
+@api_router.get("/stock/items")
+async def stock_item_names(user=Depends(get_current_user)):
+    """Every oil/material in the stock app (names + supplier codes in stock), for teaching a word."""
+    await _require_can_manage(user)
+    if _items_cache["rows"] is None or time.time() - _items_cache["at"] > 120:
+        r = await _stock_call("GET", "/items")
+        if r.status_code != 200:
+            raise HTTPException(status_code=502, detail="Stock app error listing items.")
+        names = sorted({(i.get("name") or "").strip() for i in (r.json() or []) if i.get("active", True) and i.get("name")},
+                       key=str.lower)
+        _items_cache.update(at=time.time(), rows=names)
+    codes = collections.defaultdict(set)
+    for c in await _stock_cans_cached():
+        if c.get("supplier_code"):
+            codes[c.get("item_name")].add(c["supplier_code"])
+    return [{"name": n, "codes": sorted(codes.get(n, []))} for n in _items_cache["rows"]]
+
+
+def _comp_state(p) -> str:
+    if p.get("none"):
+        return "nostock"            # admin said: not in the stock app yet
+    if not p.get("item_name"):
+        return "unknown"
+    return "ok"
+
+
+@api_router.post("/stock/read")
+async def stock_read(req: StockSuggestReq, user=Depends(get_current_user)):
+    """Chips under the formulation box: what each piece of the shorthand means."""
+    await _require_can_manage(user)
+    cans = await _stock_cans_cached()
+    catalog = _stock_catalog(cans)
+    taught = await _taught_words()
+    learned = await _stock_learned(catalog)
+    rel = stock_match.related_items(req.product_name or "", learned, [n for n, _ in catalog])
+    in_stock = collections.Counter(c.get("item_name") for c in cans)
+    out = []
+    for p in stock_match.parse_formulation(req.formulation or "", catalog, req.qty, req.unit, related=rel, taught=taught):
+        st = _comp_state(p)
+        if st == "ok" and not in_stock.get(p["item_name"]):
+            st = "nocan"            # known oil, but no can of it in stock right now
+        out.append({"text": p["text"], "key": p["key"], "label": p["label"], "item_name": p["item_name"],
+                    "supplier_code": p["supplier_code"], "qty": p["qty"], "unit": p["unit"],
+                    "filled": bool(p.get("filled")), "taught": p["taught"], "state": st})
+    return {"components": out}
+
+
+# ---- packer recipe card ----
+
+def _can_view(c: dict) -> dict:
+    v = _clean_can(c)
+    v["home"] = c.get("home")
+    v["opened"] = bool(c.get("initial_qty")) and (c.get("current_qty") or 0) < (c.get("initial_qty") or 0) - 1e-4
+    return v
+
+
+async def _people_on_order(order_id: str):
+    rows = await db.work_sessions.find({"order_id": order_id, "status": "active"},
+                                       {"_id": 0, "staff": 1, "step_label": 1}).to_list(20)
+    seen, out = set(), []
+    for r in rows:
+        if r["staff"] not in seen:
+            seen.add(r["staff"]); out.append({"name": r["staff"], "step": r.get("step_label")})
+    return out
+
+
+async def _who(order_id: str, user: dict, worker: Optional[str], pin: Optional[str], device: Optional[str]) -> str:
+    """Whose hands: a person on this order's work timer, or whoever owns the PIN."""
+    if pin:
+        return await _work_identify(pin, _work_lock_key(user, device))
+    people = [p["name"] for p in await _people_on_order(order_id)]
+    if worker and worker in people:
+        return worker
+    if user.get("role") == "admin" and worker == user.get("name"):
+        return worker
+    if len(people) == 1 and not worker:
+        return people[0]
+    raise HTTPException(status_code=428, detail="Who is doing it? Start the timer on this order, or enter your PIN.")
+
+
+def _line_cans(item: dict):
+    return item.get("formulation_cans") or []
+
+
+@api_router.get("/orders/{order_id}/stock-recipe")
+async def order_stock_recipe(order_id: str, user=Depends(get_current_user)):
+    await _require_can_manage(user)
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    all_cans = await _stock_cans_cached()
+    catalog = _stock_catalog(all_cans)
+    taught = await _taught_words()
+    learned = await _stock_learned(catalog)
+    by_item = collections.defaultdict(list)
+    for c in all_cans:
+        by_item[c.get("item_name")].append(c)
+    lines = []
+    for idx, it in enumerate(order.get("items") or []):
+        text = (it.get("formulation") or "").strip()
+        rows = _line_cans(it)
+        if not text and not rows:
+            continue
+        rel = stock_match.related_items(it.get("product_name") or "", learned, [n for n, _ in catalog])
+        comps = []
+        for p in stock_match.parse_formulation(text, catalog, it.get("qty"), it.get("unit"), related=rel, taught=taught):
+            st = _comp_state(p)
+            cans = []
+            if st == "ok":
+                lst = by_item.get(p["item_name"], [])
+                same = [c for c in lst if (c.get("supplier_code") or "") == (p["supplier_code"] or "")]
+                other = [c for c in lst if c not in same]
+                # open cans first, then oldest
+                key = lambda c: (not (_can_view(c)["opened"]), c.get("date") or "", -(c.get("current_qty") or 0))
+                cans = [_can_view(c) for c in sorted(same, key=key) + sorted(other, key=key)][:6]
+                if not cans:
+                    st = "nocan"
+            comps.append({"key": p["key"], "label": p["label"], "item_name": p["item_name"],
+                          "supplier_code": p["supplier_code"], "qty": p["qty"], "unit": p["unit"],
+                          "state": st, "cans": cans})
+        lines.append({"index": idx, "product_name": it.get("product_name"), "qty": it.get("qty"),
+                      "unit": it.get("unit"), "formulation": text, "components": comps,
+                      "taken": [r for r in rows if r.get("group_id")]})
+    in_hand = []
+    for idx, it in enumerate(order.get("items") or []):
+        for r in _line_cans(it):
+            if r.get("group_id") and r.get("via") == "flow" and not r.get("kept_at") and r.get("can_status") != "emptied":
+                in_hand.append({**r, "line_index": idx})
+    # one entry per can (two takes from the same can = one can to keep back)
+    seen, hand = set(), []
+    for r in in_hand:
+        if r["can_id"] not in seen:
+            seen.add(r["can_id"]); hand.append(r)
+    return {"order_number": order.get("order_number"), "lines": lines, "in_hand": hand,
+            "people": await _people_on_order(order_id),
+            "me": user.get("name") if user.get("role") == "admin" else None}
+
+
+class FlowTake(BaseModel):
+    line_index: int
+    tag: str
+    qty: float
+    unit: str
+    comp_key: Optional[str] = None
+    worker: Optional[str] = None
+    pin: Optional[str] = None
+    device: Optional[str] = None
+    confirm_other_oil: bool = False
+
+
+@api_router.post("/orders/{order_id}/stock-take")
+async def order_stock_take(order_id: str, req: FlowTake, user=Depends(get_current_user)):
+    await _require_can_manage(user)
+    if req.unit not in STOCK_UNITS:
+        raise HTTPException(status_code=400, detail=f"Unit must be one of {', '.join(STOCK_UNITS)}.")
+    if not req.qty or req.qty <= 0:
+        raise HTTPException(status_code=400, detail="Enter how much you took.")
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    items = order.get("items") or []
+    if not (0 <= req.line_index < len(items)):
+        raise HTTPException(status_code=400, detail="That order line no longer exists.")
+    who = await _who(order_id, user, req.worker, req.pin, req.device)
+    kind, tag = _tag_from(req.tag)
+    if kind == "loc":
+        raise HTTPException(status_code=400, detail="That's a rack sticker. Scan the can.")
+    r = await _stock_call("GET", f"/scan/{tag}")
+    if r.status_code == 404:
+        raise HTTPException(status_code=404, detail=f"No can with code {tag}.")
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail="Stock app error reading that can.")
+    can = r.json() or {}
+    if not (can.get("active") and can.get("status") == "in_stock"):
+        raise HTTPException(status_code=400, detail="This can is empty or not in stock.")
+    it = items[req.line_index]
+    if not req.confirm_other_oil:
+        catalog = _stock_catalog(await _stock_cans_cached())
+        names = {p["item_name"] for p in stock_match.parse_formulation(
+            it.get("formulation") or "", catalog, it.get("qty"), it.get("unit"), taught=await _taught_words()) if p["item_name"]}
+        if names and can.get("item_name") not in names:
+            raise HTTPException(status_code=409, detail={
+                "code": "other_oil", "message": f"This can is {can.get('item_name')}. The recipe says "
+                f"{', '.join(sorted(names))}. Use it anyway?"})
+    body = {"qty": req.qty, "unit": req.unit, "order_number": order.get("order_number"),
+            "order_channel": order.get("company") or "", "line_index": req.line_index,
+            "product_name": it.get("product_name") or "", "note": "OMS order (packer)"}
+    sr = await _stock_call("POST", f"/containers/{can['id']}/take", json_body=body,
+                           headers={"X-Worker-Name": who})
+    if sr.status_code == 400:
+        raise HTTPException(status_code=400, detail=(sr.json() or {}).get("detail", "The stock app refused it."))
+    if sr.status_code not in (200, 201):
+        raise HTTPException(status_code=502, detail="Stock app error while taking out.")
+    d = sr.json() or {}
+    now = datetime.now(timezone.utc).isoformat()
+    row = {"row_id": uuid.uuid4().hex[:10], "can_id": can["id"], "tag": can.get("tag"),
+           "item_name": can.get("item_name"), "supplier_code": can.get("supplier_code"),
+           "base_unit": can.get("base_unit"), "location": can.get("location"), "home": can.get("home"),
+           "planned_qty": req.qty, "planned_unit": req.unit, "comp_key": req.comp_key,
+           "group_id": d.get("group_id"), "taken_base_qty": d.get("taken"), "taken_base": d.get("base_unit"),
+           "taken_qty": req.qty, "taken_unit": req.unit, "left": d.get("left"), "can_status": d.get("status"),
+           "books_qty": d.get("left"), "taken_by": who, "taken_at": now, "via": "flow",
+           "added_by": user.get("name", ""), "added_at": now}
+    await db.orders.update_one({"id": order_id}, {"$push": {f"items.{req.line_index}.formulation_cans": row},
+                                                 "$set": {"updated_at": now}})
+    _stock_cache["cans"] = None
+    return row
+
+
+class FlowKeep(BaseModel):
+    place: str                      # scanned rack/row sticker (URL or code)
+    can_ids: List[str]
+    worker: Optional[str] = None
+    pin: Optional[str] = None
+    device: Optional[str] = None
+    confirm_wrong_place: bool = False
+
+
+async def _mark_rows(order_id: str, can_ids, fields: dict):
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0, "items": 1})
+    items = order.get("items") or []
+    for it in items:
+        for r in _line_cans(it):
+            if r.get("can_id") in can_ids and r.get("via") == "flow" and not r.get("kept_at"):
+                r.update(fields)
+    await db.orders.update_one({"id": order_id}, {"$set": {"items": items,
+                                                          "updated_at": datetime.now(timezone.utc).isoformat()}})
+
+
+@api_router.post("/orders/{order_id}/stock-keep")
+async def order_stock_keep(order_id: str, req: FlowKeep, user=Depends(get_current_user)):
+    """Keep one or more cans back on the scanned rack/row (same wrong-place check as the stock app)."""
+    await _require_can_manage(user)
+    if not req.can_ids:
+        raise HTTPException(status_code=400, detail="Which can?")
+    who = await _who(order_id, user, req.worker, req.pin, req.device)
+    t = (req.place or "").strip()
+    m = re.search(r"/l/([^/?#\s]+)", t, re.I)
+    code = (m.group(1) if m else t).strip()
+    if not code:
+        raise HTTPException(status_code=400, detail="Scan the rack sticker.")
+    pr = await _stock_call("GET", f"/place/{code}")
+    if pr.status_code == 404:
+        raise HTTPException(status_code=404, detail="That is not a rack sticker. Scan the rack's sticker.")
+    if pr.status_code != 200:
+        raise HTTPException(status_code=502, detail="Stock app error reading that rack.")
+    place = pr.json() or {}
+    if place.get("children"):
+        raise HTTPException(status_code=400, detail="That is the whole rack. Scan the row's sticker.")
+    mr = await _stock_call("POST", "/containers/move", headers={"X-Worker-Name": who}, json_body={
+        "container_ids": req.can_ids, "to_location_id": place["id"], "check_home": True,
+        "confirm_wrong_place": req.confirm_wrong_place, "note": "Kept back from OMS order"})
+    if mr.status_code == 409:
+        det = (mr.json() or {}).get("detail") or {}
+        raise HTTPException(status_code=409, detail=det)
+    if mr.status_code == 400:
+        raise HTTPException(status_code=400, detail=(mr.json() or {}).get("detail", "The stock app refused it."))
+    if mr.status_code not in (200, 201):
+        raise HTTPException(status_code=502, detail="Stock app error while keeping the can.")
+    await _mark_rows(order_id, set(req.can_ids), {"kept_at": datetime.now(timezone.utc).isoformat(),
+                                                  "kept_by": who, "kept_place": place.get("path") or place.get("name")})
+    _stock_cache["cans"] = None
+    return {"ok": True, "place": place.get("path") or place.get("name"), "kept": len(req.can_ids)}
+
+
+class FlowEmpty(BaseModel):
+    can_id: str
+    worker: Optional[str] = None
+    pin: Optional[str] = None
+    device: Optional[str] = None
+
+
+@api_router.post("/orders/{order_id}/stock-empty")
+async def order_stock_empty(order_id: str, req: FlowEmpty, user=Depends(get_current_user)):
+    await _require_can_manage(user)
+    who = await _who(order_id, user, req.worker, req.pin, req.device)
+    er = await _stock_call("POST", f"/containers/{req.can_id}/empty", headers={"X-Worker-Name": who},
+                           json_body={"note": "Emptied during OMS order"})
+    if er.status_code == 400:
+        raise HTTPException(status_code=400, detail=(er.json() or {}).get("detail", "The stock app refused it."))
+    if er.status_code not in (200, 201):
+        raise HTTPException(status_code=502, detail="Stock app error.")
+    await _mark_rows(order_id, {req.can_id}, {"kept_at": datetime.now(timezone.utc).isoformat(),
+                                             "kept_by": who, "kept_place": "Empty", "can_status": "emptied"})
+    _stock_cache["cans"] = None
+    return {"ok": True}
 
 
 app.include_router(api_router)

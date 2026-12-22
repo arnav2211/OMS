@@ -40,6 +40,7 @@ def _words(text: str):
     """Lower-case tokens; splits letter/digit runs (``lg2`` -> lg, 2; ``tp5`` -> tp, 5; ``.5`` -> 0.5)."""
     t = (text or "").lower().replace("&", " ")
     t = re.sub(r"[()\[\]{},;:*\"'`]", " ", t)
+    t = re.sub(r"\bt\s*-?\s*80\b", " tween 80 ", t)      # "t80" / "t 80" = Tween 80 (diluent)
     out = []
     for raw in t.split():
         for part in re.findall(r"\d*\.\d+|\d+|[a-z]+", raw):
@@ -183,15 +184,25 @@ def _to_base(qty, unit):
     return qty / 1000 if unit in ("mL", "g") else qty
 
 
-def parse_formulation(text, catalog, line_qty=None, line_unit=None, related=None):
+def word_key(text: str) -> str:
+    """The words of a piece without its numbers/units: the key a taught word is saved under
+    ("200 t80" -> "tween", "cho bs 1800" -> "cho bs")."""
+    toks = [t for t in _words(text) if not _NUM.match(t) and t not in UNIT_WORDS]
+    return " ".join(toks)
+
+
+def parse_formulation(text, catalog, line_qty=None, line_unit=None, related=None, taught=None):
     """Split formulation text into components and match each to a stock item.
 
     catalog: list of (item_name, supplier_code) pairs that are in stock.
     related: {item_name: weight} for this line (its oil / learned usage) — used to break
     ties and to resolve a bare supplier code ("hs") to that supplier's can of this oil.
-    Returns [{text, label, item_name, supplier_code, qty, unit, score}]; item_name None
-    when nothing matched (shown to the user as "not in stock").
+    taught: {word_key: {"item_name", "supplier_code"} or {"none": True}} — words the admin
+    taught once ("cb" -> Coconut Base; "khunkar" -> not in the stock app yet).
+    Returns [{text, label, key, item_name, supplier_code, qty, unit, score, taught, none}];
+    item_name None when nothing matched (shown to the user as "not in stock").
     """
+    taught = taught or {}
     related = related or {}
     lq, fam = line_base_qty(line_qty, line_unit)
     big = "kg" if fam == "mass" else "L"
@@ -215,9 +226,16 @@ def parse_formulation(text, catalog, line_qty=None, line_unit=None, related=None
                 continue
             name_toks.append((i, t))
         qtoks = [t for _, t in name_toks]
-        ranked = best_items(qtoks, catalog, limit=1, related=related, suppliers=suppliers)
-        item, sup, used, score = None, None, set(), 0
-        if ranked:
+        key = " ".join(t for t in qtoks if not _NUM.match(t))
+        tw = taught.get(key) if key else None
+        item, sup, used, score, none = None, None, set(), 0, False
+        ranked = [] if tw else best_items(qtoks, catalog, limit=1, related=related, suppliers=suppliers)
+        if tw:
+            none = bool(tw.get("none"))
+            if not none:
+                item, sup, score = tw.get("item_name"), tw.get("supplier_code") or None, 9
+            used = {qi for qi, t in enumerate(qtoks) if not _NUM.match(t)}
+        elif ranked:
             (sc, item, sup) = ranked[0]
             used, score = sc["used"], sc["hits"]
         else:
@@ -244,8 +262,8 @@ def parse_formulation(text, catalog, line_qty=None, line_unit=None, related=None
             qty = float(pick[1])
             unit = unit_after.get(pick[0]) or guess_unit(qty, lq, fam)
         label = " ".join(t for t in qtoks if not _NUM.match(t)) or piece
-        out.append({"text": piece, "label": label, "item_name": item, "supplier_code": sup,
-                    "qty": qty, "unit": unit, "score": score})
+        out.append({"text": piece, "label": label, "key": key, "item_name": item, "supplier_code": sup,
+                    "qty": qty, "unit": unit, "score": score, "taught": bool(tw), "none": none})
     # one ingredient missing its amount: it is the rest of the line ("king 1.5 + daisy" on 3 L)
     missing = [c for c in out if c["item_name"] and c["qty"] is None]
     if lq and len(missing) == 1:
@@ -266,7 +284,7 @@ def product_key(product_name: str) -> str:
     return " ".join(ws[:3])
 
 
-def learn(lines, catalog):
+def learn(lines, catalog, taught=None):
     """lines: iterable of (product_name, formulation_text).
     Returns {product_key: [(item_name, count), ...]} — the stock items each product
     has actually used, most frequent first."""
@@ -277,7 +295,7 @@ def learn(lines, catalog):
             continue
         seen = set()
         rel = related_items(product, {}, [n for n, _ in catalog])
-        for c in parse_formulation(text, catalog, related=rel):
+        for c in parse_formulation(text, catalog, related=rel, taught=taught):
             if c["item_name"] and c["item_name"] not in seen:
                 seen.add(c["item_name"])
                 by_key[k][c["item_name"]] += 1
