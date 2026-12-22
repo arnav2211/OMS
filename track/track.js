@@ -8,7 +8,7 @@
   let TOKEN = localStorage.getItem("track_token") || "";
   let ME = null;
   let tab = "live", team = [], sel = null, day = todayIST();
-  let map = null, layer = null, timer = null;
+  let map = null, layer = null, timer = null, playTimer = null;
   const range = { from: shift(todayIST(), -6), to: todayIST() };
 
   // ── helpers ────────────────────────────────────────────────────────────
@@ -55,7 +55,7 @@
   }
 
   async function render() {
-    clearInterval(timer);
+    clearInterval(timer); clearInterval(playTimer);
     if (!TOKEN) return loginView();
     try { ME = await api("/auth/me"); } catch (e) { return; }
     if (ME.role !== "admin") { toast("Admin login only"); return logout(); }
@@ -91,7 +91,7 @@
   // ── Live ───────────────────────────────────────────────────────────────
   function liveView() {
     $("#body").innerHTML = `<div class="grid"><div><div class="card"><h3>Field team</h3><div id="people"></div>
-      <p class="muted">Refreshes every 30 seconds. Location is shared only between Start Day and End Day.</p></div></div>
+      <p class="muted">Refreshes every 30 seconds. Location is shared the whole time he is logged in on the company phone.</p></div></div>
       <div id="map"></div></div>`;
     makeMap($("#map"));
     let fitted = false;
@@ -119,11 +119,13 @@
 
   // ── Day route ──────────────────────────────────────────────────────────
   async function routeView() {
+    clearInterval(playTimer);
     $("#body").innerHTML = `<div class="grid"><div><div class="card">
       <div class="ctl"><select id="who">${team.map((u) => `<option value="${u.id}" ${u.id === sel ? "selected" : ""}>${esc(u.name)}</option>`).join("")}</select>
       <button class="btn ghost" id="prev">‹</button><input type="date" id="day" value="${day}" max="${todayIST()}"><button class="btn ghost" id="next">›</button></div>
       <div id="sum" class="muted">Loading…</div></div><div class="card" style="margin-top:12px"><h3>Timeline</h3><div id="tl"></div></div></div>
-      <div><div id="map"></div><div class="legend"><span><i style="background:#16a34a"></i>Start</span><span><i style="background:#dc2626"></i>End</span><span><i style="background:#0284c7"></i>Visit</span><span><i style="background:#f59e0b"></i>Stop (5+ min)</span></div></div></div>`;
+      <div><div id="map"></div><div class="legend"><span><i style="background:#16a34a"></i>Start</span><span><i style="background:#dc2626"></i>End</span><span><i style="background:#0284c7"></i>Visit</span><span><i style="background:#f59e0b"></i>Stop (5+ min)</span><span><i style="background:#7c3aed"></i>At chosen time</span></div>
+      <div class="card" style="margin-top:12px"><h3>Where was he at…</h3><div id="at" class="muted">Pick a day with location data.</div></div></div></div>`;
     makeMap($("#map"));
     $("#who").onchange = (e) => { sel = e.target.value; routeView(); };
     $("#day").onchange = (e) => { day = e.target.value; routeView(); };
@@ -137,7 +139,10 @@
       <div><b>${d.visits.length}</b><span>Visits</span></div><div><b>${d.stay_points.length}</b><span>Stops</span></div></div>
       ${d.duties.map((x) => `<div class="muted">Active ${hm(x.started_at)} → ${x.ended_at ? hm(x.ended_at) : "<b>live now</b>"}</div>`).join("") || `<div class="muted">No location received this day.</div>`}`;
     layer.clearLayers();
-    const line = d.points.filter((p) => !p.accuracy || p.accuracy <= 150).map((p) => [p.lat, p.lng]);
+    // Rough network fixes (cell tower / Wi-Fi) sit 100s of m off and zig-zag the route; use GPS-grade ones.
+    let good = d.points.filter((p) => p.accuracy == null || p.accuracy <= 50);
+    if (good.length < 2) good = d.points.filter((p) => p.accuracy == null || p.accuracy <= 150);
+    const line = good.map((p) => [p.lat, p.lng]);
     if (line.length > 1) L.polyline(line, { color: "#0f766e", weight: 4, opacity: 0.8 }).addTo(layer);
     if (line.length) {
       L.marker(line[0], { icon: pin("#16a34a", "S") }).addTo(layer).bindPopup(`Start · ${hm(d.points[0].ts)}`);
@@ -150,12 +155,55 @@
     const all = line.concat(d.visits.filter((v) => v.geo).map((v) => [v.geo.lat, v.geo.lng]));
     if (all.length) map.fitBounds(all, { maxZoom: 16, padding: [40, 40] });
     const events = [
-      ...d.duties.map((x) => ({ t: x.started_at, h: `▶ Started day` })),
-      ...d.duties.filter((x) => x.ended_at).map((x) => ({ t: x.ended_at, h: `■ Ended day` })),
+      ...d.duties.map((x) => ({ t: x.started_at, h: `▶ Location on` })),
+      ...d.duties.filter((x) => x.ended_at).map((x) => ({ t: x.ended_at, h: `■ No location after this` })),
       ...d.visits.map((v, i) => ({ t: v.at, h: `<b>${i + 1}. ${esc(v.customer_name)}</b> <span class="oc ${ocClass(v.outcome)}">${esc(v.outcome)}</span><div class="muted">${esc(v.purpose)}${v.notes ? " · " + esc(v.notes) : ""}${v.geo ? "" : " · no location"}</div>` })),
       ...d.stay_points.map((s) => ({ t: s.arrival, h: `<span class="muted">⏸ Stopped ${Math.round(s.duration_min)} min</span>` })),
     ].sort((a, b) => new Date(a.t) - new Date(b.t));
+    atTime(good);
     $("#tl").innerHTML = events.length ? events.map((e) => `<div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid #f1f5f9"><span class="muted" style="width:64px;flex-shrink:0">${hm(e.t)}</span><div>${e.h}</div></div>`).join("") : `<div class="empty">Nothing recorded.</div>`;
+  }
+
+  // Where was he at a chosen moment: slider, exact time box, replay, click on the route.
+  function atTime(pts) {
+    const box = $("#at");
+    if (!pts.length) { box.textContent = "No location received this day."; return; }
+    const ms = (p) => new Date(p.ts).getTime();
+    const t0 = ms(pts[0]), t1 = ms(pts[pts.length - 1]);
+    const hhmm = (t) => new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" });
+    box.innerHTML = `<div class="ctl"><button class="btn ghost" id="play">▶ Replay</button>
+      <input type="range" id="slide" min="${t0}" max="${t1}" step="60000" value="${t1}" style="flex:1;min-width:120px">
+      <input type="time" id="attime" value="${hhmm(t1)}"></div><div id="atinfo" style="margin-top:6px"></div>`;
+    const here = L.marker([pts[0].lat, pts[0].lng], { icon: pin("#7c3aed", "●"), zIndexOffset: 1000 }).addTo(layer);
+    const ring = L.circle([pts[0].lat, pts[0].lng], { radius: 0, color: "#7c3aed", weight: 1, fillOpacity: 0.08 }).addTo(layer);
+    const show = (t, pan) => {
+      let i = 0;                                  // last fix at or before t
+      while (i + 1 < pts.length && ms(pts[i + 1]) <= t) i++;
+      const p = pts[i], next = pts[i + 1];
+      here.setLatLng([p.lat, p.lng]); ring.setLatLng([p.lat, p.lng]).setRadius(p.accuracy || 0);
+      if (pan) map.panTo([p.lat, p.lng]);
+      const gapMin = next ? (ms(next) - ms(p)) / 60000 : (t - ms(p)) / 60000;
+      const noSignal = t < t0 ? `Before his first location of the day (${hm(pts[0].ts)}).`
+        : gapMin > 20 && t - ms(p) > 20 * 60000 ? `No location between ${hm(p.ts)} and ${next ? hm(next.ts) : "the end of the day"} (phone off, no signal or logged out). Last known place:` : "";
+      $("#atinfo").innerHTML = `<b>${hm(new Date(t).toISOString())}</b> · ${noSignal || "he was here"}
+        <div class="muted">Location from ${hm(p.ts)}${p.accuracy ? ` · ±${Math.round(p.accuracy)} m` : ""}${p.battery != null ? ` · 🔋${p.battery}%` : ""}
+        · <a target="_blank" rel="noopener" href="https://www.google.com/maps?q=${p.lat},${p.lng}">Open in Google Maps</a></div>`;
+      $("#slide").value = Math.min(Math.max(t, t0), t1);
+      $("#attime").value = hhmm(t);
+    };
+    $("#slide").oninput = (e) => { clearInterval(playTimer); show(+e.target.value, false); };
+    $("#attime").onchange = (e) => { clearInterval(playTimer); if (e.target.value) show(new Date(`${day}T${e.target.value}:00+05:30`).getTime(), true); };
+    $("#play").onclick = () => {
+      clearInterval(playTimer);
+      let t = t0;
+      playTimer = setInterval(() => { show(t, true); t += 5 * 60000; if (t > t1) { show(t1, true); clearInterval(playTimer); } }, 250);
+    };
+    map.on("click", (e) => {                      // click near the route: when was he there?
+      let best = null, bd = Infinity;
+      pts.forEach((p) => { const dd = map.distance(e.latlng, [p.lat, p.lng]); if (dd < bd) { bd = dd; best = p; } });
+      if (best && bd < 300) { clearInterval(playTimer); show(ms(best), false); }
+    });
+    show(t1, false);
   }
 
   function visitHtml(v) {
