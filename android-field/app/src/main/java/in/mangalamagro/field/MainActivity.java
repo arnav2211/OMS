@@ -56,7 +56,6 @@ public class MainActivity extends Activity {
     private volatile String currentHost = HOST;
     private ValueCallback<Uri[]> fileCallback;
     private Uri cameraUri;
-    private boolean askedBattery;
     private boolean gated;            // blocked until the app is updated
     private Button updateBtn;
     private TextView updateStatus;
@@ -92,6 +91,7 @@ public class MainActivity extends Activity {
         if (Store.active(this) && LocationService.hasFine(this)) LocationService.start(this);
         JSONObject known = Updater.known(this);
         if (known != null) showUpdateGate(known);
+        else ensureSetup();            // first open: ask for everything right away
     }
 
     /**
@@ -222,7 +222,7 @@ public class MainActivity extends Activity {
         public void startTracking(String token, String apiBase) {
             if (!ours() || token == null || token.isEmpty() || apiBase == null || !apiBase.startsWith("https://")) return;
             Store.setSession(MainActivity.this, token, apiBase);
-            runOnUiThread(() -> askPermissions(false));
+            runOnUiThread(MainActivity.this::ensureSetup);
         }
 
         @JavascriptInterface
@@ -235,7 +235,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void fixPermissions() {
             if (!ours()) return;
-            runOnUiThread(() -> askPermissions(true));
+            runOnUiThread(MainActivity.this::fixLocation);
         }
 
         @JavascriptInterface
@@ -271,56 +271,184 @@ public class MainActivity extends Activity {
         return "ok";
     }
 
-    // ---------- permissions: location -> all the time -> notifications -> battery ----------
-    private void askPermissions(boolean userAsked) {
-        if (!Store.active(this)) return;
-        if (!LocationService.hasFine(this)) {
-            if (userAsked && Build.VERSION.SDK_INT >= 23
-                    && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)
-                    && wasAsked("fine")) {
-                openAppSettings("Allow Location for CitSpray OMS, choose \"Allow all the time\".");
-                return;
-            }
-            markAsked("fine");
-            requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_FINE);
-            return;
-        }
-        LocationService.start(this);
-        if ("gps_off".equals(permissionState())) {
-            new AlertDialog.Builder(this).setTitle("Turn on Location")
-                    .setMessage("Location (GPS) is off on this phone. Turn it on to share your location.")
-                    .setPositiveButton("Open settings", (d, w) -> startSafe(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)))
-                    .setNegativeButton("Later", null).show();
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= 29 && checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-                != PackageManager.PERMISSION_GRANTED) {
-            new AlertDialog.Builder(this).setTitle("Allow all the time")
-                    .setMessage("So your location is shared also when the phone is locked, choose \"Allow all the time\" on the next screen.")
-                    .setCancelable(false)
-                    .setPositiveButton("Continue", (d, w) -> requestPermissions(
-                            new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, REQ_BG))
-                    .show();
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED && !wasAsked("notif")) {
-            markAsked("notif");
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
-            return;
-        }
+    // ---------- one-time setup: every permission from one button ----------
+    // Shown at first open (before login) and whenever a required permission is
+    // missing. "Allow all" walks through each system screen back to back; Android
+    // itself does not allow granting them all in a single popup.
+    private boolean setupShown, chaining, pendingStep;
+    private final java.util.Set<String> triedThisRound = new java.util.HashSet<>();
+    private LinearLayout setupRows;
+    private TextView setupStatus;
+
+    private boolean locOk() { return LocationService.hasFine(this); }
+    private boolean bgOk() {
+        return Build.VERSION.SDK_INT < 29 || checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+    private boolean notifOk() {
+        return Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+    private boolean installOk() { return Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls(); }
+    private boolean batteryOk() {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName()) && (userAsked || !askedBattery)) {
-            askedBattery = true;
-            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:" + getPackageName()));
-            startSafe(i);
+        return pm == null || pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+    /** Required to use the app. Notifications and battery are asked too but don't block. */
+    private boolean setupDone() { return locOk() && bgOk() && installOk(); }
+
+    private void ensureSetup() {
+        if (gated) return;
+        if (setupDone()) {
+            if (setupShown) {
+                setupShown = false;
+                chaining = false;
+                setContentView(web);
+            }
+            if (Store.active(this)) LocationService.start(this);
+            return;
+        }
+        if (!setupShown) showSetup(); else renderSetup();
+    }
+
+    private void showSetup() {
+        setupShown = true;
+        float dp = getResources().getDisplayMetrics().density;
+        int pad = (int) (24 * dp);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(pad, pad, pad, pad);
+        box.setBackgroundColor(Color.WHITE);
+        TextView title = new TextView(this);
+        title.setText("Set up CitSpray OMS");
+        title.setTextSize(24);
+        title.setTextColor(Color.parseColor("#065F46"));
+        TextView body = new TextView(this);
+        body.setText("This is a company phone. Allow these once and the app will share location "
+                + "and update itself without asking again.");
+        body.setTextSize(15);
+        body.setTextColor(Color.DKGRAY);
+        body.setPadding(0, pad / 3, 0, pad / 2);
+        setupRows = new LinearLayout(this);
+        setupRows.setOrientation(LinearLayout.VERTICAL);
+        Button all = new Button(this);
+        all.setText("Allow all");
+        all.setOnClickListener(v -> {
+            triedThisRound.clear();
+            chaining = true;
+            nextSetupStep();
+        });
+        setupStatus = new TextView(this);
+        setupStatus.setTextColor(Color.GRAY);
+        setupStatus.setPadding(0, pad / 3, 0, 0);
+        box.addView(title);
+        box.addView(body);
+        box.addView(setupRows);
+        box.addView(all);
+        box.addView(setupStatus);
+        setContentView(box);
+        renderSetup();
+    }
+
+    private void renderSetup() {
+        if (setupRows == null) return;
+        setupRows.removeAllViews();
+        addSetupRow("Location: Allow all the time", locOk() && bgOk(), "loc");
+        addSetupRow("Install app updates", installOk(), "install");
+        addSetupRow("Notifications", notifOk(), "notif");
+        addSetupRow("Battery: no restrictions", batteryOk(), "battery");
+    }
+
+    private void addSetupRow(String label, boolean ok, String key) {
+        float dp = getResources().getDisplayMetrics().density;
+        TextView t = new TextView(this);
+        t.setText((ok ? "\u2713  " : "\u25CB  ") + label + (ok ? "" : "   (tap to allow)"));
+        t.setTextSize(16);
+        t.setTextColor(ok ? Color.parseColor("#059669") : Color.parseColor("#B45309"));
+        t.setPadding(0, (int) (10 * dp), 0, (int) (10 * dp));
+        if (!ok) t.setOnClickListener(v -> openSetupItem(key));
+        setupRows.addView(t);
+    }
+
+    /** One item by hand (after it was refused): its own settings screen. */
+    private void openSetupItem(String key) {
+        chaining = false;
+        pendingStep = true;
+        switch (key) {
+            case "install":
+                Toast.makeText(this, "Turn ON \"Allow from this source\", then go back.", Toast.LENGTH_LONG).show();
+                startSafe(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                break;
+            case "battery":
+                startSafe(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+                break;
+            default:   // location / notifications
+                openAppSettings(key.equals("loc")
+                        ? "Permissions > Location > \"Allow all the time\", then go back."
+                        : "Notifications > turn on, then go back.");
         }
     }
 
-    private boolean wasAsked(String k) { return getPreferences(MODE_PRIVATE).getBoolean("asked_" + k, false); }
-    private void markAsked(String k) { getPreferences(MODE_PRIVATE).edit().putBoolean("asked_" + k, true).apply(); }
+    private void nextSetupStep() {
+        if (!setupShown) return;
+        renderSetup();
+        String step = (!locOk() || !notifOk()) && !triedThisRound.contains("basic") ? "basic"
+                : !bgOk() && locOk() ? "bg"
+                : !batteryOk() ? "battery"
+                : !installOk() ? "install" : null;
+        if (step == null || triedThisRound.contains(step)) {
+            chaining = false;
+            if (!setupDone()) setupStatus.setText("Some are still off. Tap each one above to allow it.");
+            ensureSetup();
+            return;
+        }
+        triedThisRound.add(step);
+        pendingStep = true;
+        switch (step) {
+            case "basic": {
+                List<String> p = new ArrayList<>();
+                if (!locOk()) { p.add(Manifest.permission.ACCESS_FINE_LOCATION); p.add(Manifest.permission.ACCESS_COARSE_LOCATION); }
+                if (!notifOk()) p.add(Manifest.permission.POST_NOTIFICATIONS);
+                requestPermissions(p.toArray(new String[0]), REQ_FINE);
+                break;
+            }
+            case "bg":
+                Toast.makeText(this, "Choose \"Allow all the time\", then go back.", Toast.LENGTH_LONG).show();
+                requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, REQ_BG);
+                break;
+            case "battery":
+                startSafe(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+                break;
+            default:
+                Toast.makeText(this, "Turn ON \"Allow from this source\", then go back.", Toast.LENGTH_LONG).show();
+                startSafe(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+        }
+    }
+
+    /** A permission popup or settings screen closed: show the result, go on to the next one. */
+    private void setupStepReturned() {
+        if (!pendingStep) return;
+        pendingStep = false;
+        web.post(() -> {
+            renderSetup();
+            if (chaining) nextSetupStep(); else ensureSetup();
+        });
+    }
+
+    /** From the web app's "Fix now" button. */
+    private void fixLocation() {
+        if (!setupDone()) {
+            if (!setupShown) showSetup();
+            triedThisRound.clear();
+            chaining = true;
+            nextSetupStep();
+        } else if ("gps_off".equals(permissionState())) {
+            startSafe(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+        } else {
+            LocationService.start(this);
+        }
+    }
 
     private void openAppSettings(String msg) {
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
@@ -330,23 +458,14 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
         super.onRequestPermissionsResult(code, perms, res);
-        if (code == REQ_FINE && !LocationService.hasFine(this)) {
-            Toast.makeText(this, "Location is needed for this work phone.", Toast.LENGTH_LONG).show();
-            return;
-        }
-        if (code == REQ_BG && Build.VERSION.SDK_INT >= 29 && checkSelfPermission(
-                Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            openAppSettings("Tap Permissions > Location > \"Allow all the time\".");
-            return;
-        }
-        askPermissions(false);
+        setupStepReturned();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         checkForUpdate();
-        if (Store.active(this) && LocationService.hasFine(this)) LocationService.start(this);
+        if (pendingStep) setupStepReturned(); else ensureSetup();
     }
 
     // ---------- WebView plumbing ----------
