@@ -17572,14 +17572,7 @@ async def location_history(user_id: str, date: Optional[str] = None, admin=Depen
         {"user_id": user_id, "ts": {"$gte": start, "$lt": end}}, {"_id": 0}
     ).sort("ts", 1).to_list(20000)
 
-    total_m = 0.0
-    prev = None
-    for p in pings:
-        if prev is not None:
-            # skip obviously bad jumps from low-accuracy fixes
-            if (p.get("accuracy") or 0) <= 100:
-                total_m += _haversine_m(prev["lat"], prev["lng"], p["lat"], p["lng"])
-        prev = p
+    total_m = _path_m(pings)
     return {
         "user_id": user_id,
         "date": date or datetime.now(timezone.utc).astimezone(IST).strftime("%Y-%m-%d"),
@@ -17716,20 +17709,36 @@ def _geo_dict(g: Optional[FieldGeo]):
     return {"lat": g.lat, "lng": g.lng, "accuracy": g.accuracy}
 
 
-async def _day_distance_km(uid: str, start: str, end: str) -> float:
+DIST_MAX_ACC_M = 50     # rougher fixes (cell tower / Wi-Fi, ~100 m+) never count as travel
+
+
+def _path_m(pings) -> float:
+    """Distance along time-ordered pings, counting only real movement.
+
+    Phones mix GPS fixes (5-20 m) with network fixes that can sit 200+ m away;
+    hopping between the two made a stationary phone "travel" 0.9 km
+    (fieldtest, 22 Dec 2026). So: skip fixes worse than DIST_MAX_ACC_M, and only
+    count a move larger than the two fixes' combined uncertainty (min 15 m).
+    """
     total, prev = 0.0, None
-    async for p in db.locations.find({"user_id": uid, "ts": {"$gte": start, "$lt": end}},
-                                     {"_id": 0, "lat": 1, "lng": 1, "accuracy": 1}).sort("ts", 1):
-        if (p.get("accuracy") or 0) > 100:
+    for p in pings:
+        acc = p.get("accuracy")
+        if acc is None or acc > DIST_MAX_ACC_M:
             continue
-        if prev is not None:
-            d = _haversine_m(prev["lat"], prev["lng"], p["lat"], p["lng"])
-            if d >= 15:                 # ignore GPS jitter while standing still
-                total += d
-                prev = p
-        else:
+        if prev is None:
             prev = p
-    return round(total / 1000.0, 1)
+            continue
+        d = _haversine_m(prev["lat"], prev["lng"], p["lat"], p["lng"])
+        if d >= max(15.0, (prev.get("accuracy") or 0) + acc):
+            total += d
+            prev = p
+    return total
+
+
+async def _day_distance_km(uid: str, start: str, end: str) -> float:
+    pings = await db.locations.find({"user_id": uid, "ts": {"$gte": start, "$lt": end}},
+                                    {"_id": 0, "lat": 1, "lng": 1, "accuracy": 1}).sort("ts", 1).to_list(20000)
+    return round(_path_m(pings) / 1000.0, 1)
 
 
 @api_router.get("/field/me")

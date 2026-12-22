@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import api from "@/lib/api";
 import {
   Loader2, MapPinned, ClipboardPlus, FileText, UserPlus,
-  Phone, CheckCircle2, CalendarClock, Route, IndianRupee, AlertTriangle,
+  Phone, CheckCircle2, CalendarClock, IndianRupee, AlertTriangle,
 } from "lucide-react";
 import { useFieldDuty, nativeApp, FIELD_APK_URL } from "@/pages/field/FieldDuty";
 import VisitForm from "@/pages/field/VisitForm";
@@ -56,11 +56,10 @@ export default function FieldHome() {
       )}
 
       {/* Today */}
-      <section className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+      <section className="grid grid-cols-3 gap-2.5">
         <Stat icon={MapPinned} label="Visits today" value={t.visits ?? 0} tone="bg-sky-100 text-sky-700" />
         <Stat icon={ClipboardPlus} label={`Orders · ${inr(t.order_value)}`} value={t.orders ?? 0} tone="bg-violet-100 text-violet-700" />
         <Stat icon={FileText} label="PIs today" value={t.pis ?? 0} tone="bg-amber-100 text-amber-700" />
-        <Stat icon={Route} label="Km travelled" value={t.km ?? 0} tone="bg-emerald-100 text-emerald-700" />
       </section>
 
       {/* Quick actions */}
