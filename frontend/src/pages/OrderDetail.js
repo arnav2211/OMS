@@ -6,6 +6,8 @@ import { compressImage } from "@/lib/compressImage";
 import { uploadImage as uploadPhoto } from "@/lib/uploadImage";
 import { useAuth } from "@/contexts/AuthContext";
 import OrderWorkStrip from "@/components/OrderWorkStrip";
+import OrderStockCard from "@/components/OrderStockCard";
+import FormulationChips from "@/components/FormulationChips";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -847,6 +849,9 @@ export default function OrderDetail() {
       {/* Packing work: start / continue / finish by PIN, and who is on it right now */}
       <OrderWorkStrip kind="order" orderId={order.id} status={order.status} onChanged={loadOrder} />
 
+      {/* Oil from stock: packers scan cans out and back here (stock flow v2, admin switch) */}
+      {stockLink?.enabled && <OrderStockCard orderId={order.id} stock={stockLink} onChanged={loadOrder} />}
+
       {/* Items */}
       <Card>
         <CardHeader className="pb-3"><CardTitle className="text-base">Items ({order.items?.length})</CardTitle></CardHeader>
@@ -1375,7 +1380,11 @@ export default function OrderDetail() {
                   updated[i] = { ...updated[i], formulation: e.target.value };
                   setFormulationItems(updated);
                 }} placeholder="Enter formulation..." className="min-h-[80px]" data-testid={`formulation-input-${i}`} />
-                {stockLink?.enabled && (
+                {stockLink?.enabled && stockLink?.flow_v2 && (
+                  <FormulationChips productName={item.product_name} text={item.formulation}
+                    qty={item.qty} unit={item.unit} canTeach={isAdmin} />
+                )}
+                {stockLink?.enabled && !stockLink?.flow_v2 && (
                   <StockCans
                     orderId={id}
                     lineIndex={i}
