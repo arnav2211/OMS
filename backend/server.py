@@ -14163,9 +14163,17 @@ def _auto_redispatch_blocked(order: dict, by: str) -> bool:
     same label (e.g. the parcel came back RTO). Only a new label dispatches it again."""
     if not str(by or "").endswith("(auto)"):
         return False
-    undone = {str((u.get("previous_dispatch") or {}).get("lr_no") or "").strip()
-              for u in (order.get("undispatch_log") or [])} - {""}
-    hit = undone & _live_label_ids(order)
+    # Only an un-dispatch AFTER the label was booked/linked counts. Linking the same LR again
+    # after un-dispatching a wrong manual dispatch (CS-2398) is a fresh start, not an RTO.
+    hit = set()
+    for _, key, _f in _LIVE_LABEL_KEYS:
+        sh = order.get(key) or {}
+        ids = {str(sh.get(f) or "").strip() for f in _LABEL_ID_FIELDS} - {""}
+        linked = str(sh.get("attached_at") or sh.get("booked_at") or "")
+        for u in order.get("undispatch_log") or []:
+            lr = str((u.get("previous_dispatch") or {}).get("lr_no") or "").strip()
+            if lr in ids and str(u.get("at") or "") >= linked:
+                hit.add(lr)
     if hit:
         logging.info(f"auto-dispatch held for {order.get('order_number')}: label {', '.join(hit)} was un-dispatched")
     return bool(hit)
