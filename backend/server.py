@@ -14237,6 +14237,20 @@ def _address_lines(sa: dict, cap: int = 120) -> tuple:
     return line1[:cap], line2[:cap]
 
 
+def _amazon_name(name) -> str:
+    """Recipient name Amazon accepts: one line, at most 50 characters.
+
+    Longer names fail the whole booking with DESTINATION_NAME_INVALID (A-407),
+    e.g. THE NILGIRIS EUCALYPTUS OIL AND ESSENTIAL OILS DISTILLERY (CS-2483).
+    Cuts on a word boundary where it can.
+    """
+    s = re.sub(r"\s+", " ", str(name or "")).strip() or "Customer"
+    if len(s) <= 50:
+        return s
+    cut = s[:50]
+    return (cut.rsplit(" ", 1)[0] if " " in cut[20:] else cut).strip()
+
+
 def _amazon_address_lines(sa: dict) -> dict:
     """The recipient address split across Amazon's three 60-character lines.
 
@@ -14459,7 +14473,7 @@ async def amazon_quote_order(req: AmazonBookRequest, user=Depends(get_current_us
     sa = order.get("shipping_address") or {}
     phone = await _order_recipient_phone(order)
     ship_to = {
-        "name": sa.get("address_name") or order.get("customer_name") or "Customer",
+        "name": _amazon_name(sa.get("address_name") or order.get("customer_name")),
         **_amazon_address_lines(sa),
         "city": sa.get("city") or "", "stateOrRegion": sa.get("state") or "",
         "postalCode": sa.get("pincode") or "", "countryCode": "IN",
@@ -14547,7 +14561,7 @@ async def amazon_book_order(req: AmazonBookRequest, user=Depends(get_current_use
             detail="Customer has no valid phone number. Add one to the customer record before booking — the courier needs it for delivery.",
         )
     ship_to = {
-        "name": sa.get("address_name") or order.get("customer_name") or "Customer",
+        "name": _amazon_name(sa.get("address_name") or order.get("customer_name")),
         **_amazon_address_lines(sa),
         "city": sa.get("city") or "", "stateOrRegion": sa.get("state") or "",
         "postalCode": sa.get("pincode") or "", "countryCode": "IN",
