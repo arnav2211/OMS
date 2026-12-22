@@ -1,7 +1,7 @@
 {
-  "versionCode": 5,
-  "versionName": "1.4",
+  "versionCode": 6,
+  "versionName": "1.5",
   "url": "https://track.mangalamagro.in/field.apk",
-  "sha256": "0a27e5cb25016bf971e6e7c6647484b35e12929513975099665721e87f188ca0",
-  "notes": "Location sharing restarts by itself right after an update"
+  "sha256": "aab6e0cac553983ce90679025e90573fea4fc65f64e0086074c340e3d22b703f",
+  "notes": "Quieter: no Location sharing notification text or status-bar icon"
 }

@@ -41,7 +41,7 @@ import java.util.concurrent.Executors;
  * when standing still; pings that fail (no signal) are queued and sent later.
  */
 public class LocationService extends Service implements LocationListener {
-    static final String CHANNEL = "tracking";
+    static final String CHANNEL = "app_running";
     static volatile boolean running = false;
 
     private static final long SEND_EVERY_MS = 60_000;
@@ -234,25 +234,41 @@ public class LocationService extends Service implements LocationListener {
         return f.format(new Date(t));
     }
 
+    /**
+     * Android requires a notification while an app uses location in the background
+     * (without it the system stops the service). Kept as quiet as Android allows:
+     * minimum importance = no status-bar icon, folded at the bottom of the shade,
+     * hidden on the lock screen, no sound, no "location sharing" wording.
+     */
     private Notification notification() {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL, "Location sharing", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("Shown while your location is shared with CitSpray");
-            ch.setShowBadge(false);
-            nm.createNotificationChannel(ch);
+        if (Build.VERSION.SDK_INT >= 26) {
+            // Channel importance can't be lowered after creation, so v1.0-1.4's channel is replaced.
+            if (nm.getNotificationChannel("tracking") != null) nm.deleteNotificationChannel("tracking");
+            if (nm.getNotificationChannel(CHANNEL) == null) {
+                NotificationChannel ch = new NotificationChannel(CHANNEL, "App running", NotificationManager.IMPORTANCE_MIN);
+                ch.setShowBadge(false);
+                ch.setSound(null, null);
+                ch.enableVibration(false);
+                ch.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
+                nm.createNotificationChannel(ch);
+            }
         }
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
-        return b.setSmallIcon(R.drawable.ic_stat_pin)
-                .setContentTitle("Location sharing is ON")
-                .setContentText("CitSpray OMS · sign out in the app to stop")
+        b.setSmallIcon(R.drawable.ic_stat_pin)
+                .setContentTitle("CitSpray OMS")
                 .setOngoing(true)
-                .setContentIntent(open)
-                .build();
+                .setShowWhen(false)
+                .setVisibility(Notification.VISIBILITY_SECRET)
+                .setPriority(Notification.PRIORITY_MIN)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setContentIntent(open);
+        if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED);
+        return b.build();
     }
 
     @Override
