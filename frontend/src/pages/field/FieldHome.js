@@ -1,15 +1,8 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import api from "@/lib/api";
-import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
-import {
-  MapPin, Play, Square, ShieldCheck, Loader2, MapPinned, ClipboardPlus, FileText, UserPlus,
+  MapPin, Loader2, MapPinned, ClipboardPlus, FileText, UserPlus,
   Phone, CheckCircle2, CalendarClock, Route, IndianRupee, AlertTriangle,
 } from "lucide-react";
 import { useFieldDuty } from "@/pages/field/FieldDuty";
@@ -17,34 +10,6 @@ import VisitForm from "@/pages/field/VisitForm";
 
 const fmtTime = (iso) => (iso ? new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" }) : "");
 const inr = (n) => `₹${Math.round(n || 0).toLocaleString("en-IN")}`;
-
-function Consent({ onAccept }) {
-  const [ok, setOk] = useState(false);
-  const [busy, setBusy] = useState(false);
-  return (
-    <div className="mx-auto max-w-md space-y-4 rounded-2xl border bg-card p-5 shadow-sm" data-testid="field-consent">
-      <div className="flex items-center gap-3">
-        <div className="rounded-xl bg-primary/10 p-2.5 text-primary"><ShieldCheck className="h-6 w-6" /></div>
-        <h2 className="text-lg font-bold">Location sharing at work</h2>
-      </div>
-      <ul className="space-y-2.5 text-sm text-muted-foreground">
-        <li>• When you tap <b className="text-foreground">Start Day</b>, your phone's location is shared with management until you tap <b className="text-foreground">End Day</b>.</li>
-        <li>• It is <b className="text-foreground">not shared</b> when you are off duty.</li>
-        <li>• While on duty, the top of the app shows <b className="text-emerald-700">Tracking ON</b>.</li>
-        <li>• Each visit you log is tagged with the place where you logged it.</li>
-        <li>• Management uses this for route, visit and attendance reports.</li>
-      </ul>
-      <label className="flex items-start gap-3 rounded-lg border p-3 text-sm">
-        <Checkbox checked={ok} onCheckedChange={(v) => setOk(!!v)} className="mt-0.5" data-testid="consent-check" />
-        <span>I understand and agree to share my location during work hours.</span>
-      </label>
-      <Button className="h-11 w-full" disabled={!ok || busy} data-testid="consent-accept"
-        onClick={async () => { setBusy(true); try { await onAccept(); } catch { toast.error("Could not save, try again"); } setBusy(false); }}>
-        {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Accept and continue
-      </Button>
-    </div>
-  );
-}
 
 function Stat({ icon: Icon, label, value, tone }) {
   return (
@@ -58,58 +23,39 @@ function Stat({ icon: Icon, label, value, tone }) {
 
 export default function FieldHome() {
   const navigate = useNavigate();
-  const { me, refresh, onDuty, gps, lastSent, queued, startDay, endDay, acceptConsent } = useFieldDuty();
-  const [busy, setBusy] = useState(false);
-  const [confirmEnd, setConfirmEnd] = useState(false);
+  const { me, refresh, gps, lastSent, queued } = useFieldDuty();
   const [visitFor, setVisitFor] = useState(null);
 
   if (!me) return <div className="flex h-60 items-center justify-center text-muted-foreground"><Loader2 className="h-6 w-6 animate-spin" /></div>;
-  if (!me.consent) return <Consent onAccept={acceptConsent} />;
 
+  const ok = gps === "on";
   const t = me.today || {};
   const due = me.follow_ups_due || [];
 
-  const doStart = async () => { setBusy(true); await startDay(); setBusy(false); };
-  const doEnd = async () => { setConfirmEnd(false); setBusy(true); await endDay(); setBusy(false); };
 
   return (
     <div className="space-y-4" data-testid="field-home">
-      {/* Duty card */}
-      <section className={`overflow-hidden rounded-2xl border shadow-sm ${onDuty ? "border-emerald-200 bg-gradient-to-br from-emerald-50 to-background dark:from-emerald-950/30" : "bg-card"}`}>
-        <div className="space-y-3 p-4">
+      {/* Tracking card */}
+      <section className={`overflow-hidden rounded-2xl border shadow-sm ${ok ? "border-emerald-200 bg-gradient-to-br from-emerald-50 to-background dark:from-emerald-950/30" : "border-amber-200 bg-amber-50/60"}`} data-testid="tracking-card">
+        <div className="space-y-2 p-4">
           <div className="flex items-center justify-between">
             <div>
               <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short" })}</p>
-              <p className="text-lg font-bold">{onDuty ? `On duty since ${fmtTime(me.duty.started_at)}` : "You are off duty"}</p>
+              <p className="text-lg font-bold">{ok ? "Location sharing is ON" : gps === "waiting" || gps === "idle" ? "Getting your location…" : "Location is blocked"}</p>
             </div>
-            <MapPin className={`h-8 w-8 ${onDuty ? "text-emerald-600" : "text-muted-foreground/40"}`} />
+            <MapPin className={`h-8 w-8 ${ok ? "text-emerald-600" : "text-amber-500"}`} />
           </div>
-          {onDuty ? (
-            <>
-              <p className="text-xs text-muted-foreground">
-                {gps === "on" && (lastSent ? `Location shared · last update ${fmtTime(lastSent.toISOString())}` : "Location shared")}
-                {gps === "waiting" && "Waiting for GPS…"}
-                {queued > 0 && ` · ${queued} waiting for signal`}
-              </p>
-              {(gps === "denied" || gps === "error") && (
-                <div className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span>Location is blocked. Turn on GPS, then allow location for this site in the browser settings (lock icon next to the address).</span>
-                </div>
-              )}
-              <p className="text-[11px] text-muted-foreground">Keep this app open in the background during work. If the phone stays locked for long, updates may pause until you open it again.</p>
-              <Button variant="destructive" className="h-12 w-full text-base" disabled={busy} onClick={() => setConfirmEnd(true)} data-testid="end-day">
-                {busy ? <Loader2 className="mr-2 h-5 w-5 animate-spin" /> : <Square className="mr-2 h-5 w-5" />} End Day
-              </Button>
-            </>
-          ) : (
-            <>
-              <p className="text-xs text-muted-foreground">Tap Start Day when you begin work. Your location is shared only until you end the day.</p>
-              <Button className="h-12 w-full bg-emerald-600 text-base hover:bg-emerald-700" disabled={busy} onClick={doStart} data-testid="start-day">
-                {busy ? <Loader2 className="mr-2 h-5 w-5 animate-spin" /> : <Play className="mr-2 h-5 w-5" />} Start Day
-              </Button>
-            </>
+          <p className="text-xs text-muted-foreground">
+            {ok && (lastSent ? `Last update ${fmtTime(lastSent.toISOString())}` : "Sharing")}
+            {queued > 0 && ` · ${queued} waiting for signal`}
+          </p>
+          {(gps === "denied" || gps === "error") && (
+            <div className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>Turn on GPS, then allow location for this site in the browser settings (lock icon next to the address).</span>
+            </div>
           )}
+          <p className="text-[11px] text-muted-foreground">Keep this app open in the background. If the phone stays locked for long, updates may pause until you open it again.</p>
         </div>
       </section>
 
@@ -166,18 +112,6 @@ export default function FieldHome() {
       <VisitForm open={!!visitFor} initial={visitFor && visitFor.customer_name ? { ...visitFor, id: undefined } : null}
         onClose={() => setVisitFor(null)} onSaved={refresh} />
 
-      <AlertDialog open={confirmEnd} onOpenChange={setConfirmEnd}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>End your day?</AlertDialogTitle>
-            <AlertDialogDescription>Location sharing will stop until you tap Start Day again.</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={doEnd} data-testid="end-day-confirm">End Day</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
   );
 }

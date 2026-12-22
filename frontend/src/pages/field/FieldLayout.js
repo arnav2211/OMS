@@ -1,8 +1,9 @@
 import { useMemo } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { AuthContext, useAuth } from "@/contexts/AuthContext";
-import { Home, ClipboardList, MapPinned, FileText, Users, LogOut } from "lucide-react";
+import { Home, ClipboardList, MapPinned, FileText, Users, LogOut, Loader2 } from "lucide-react";
 import { FieldDutyProvider, useFieldDuty } from "@/pages/field/FieldDuty";
+import FieldConsent from "@/pages/field/FieldConsent";
 
 const TABS = [
   { label: "Home", icon: Home, path: "/" },
@@ -20,7 +21,7 @@ function DutyPill() {
   const { onDuty, gps } = useFieldDuty() || {};
   if (!onDuty) {
     return <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-[11px] font-medium text-muted-foreground" data-testid="duty-pill-off">
-      <span className="h-2 w-2 rounded-full bg-gray-400" /> Off duty</span>;
+      <span className="h-2 w-2 rounded-full bg-gray-400" /> Not sharing</span>;
   }
   const bad = gps === "denied" || gps === "error";
   return (
@@ -37,6 +38,11 @@ function DutyPill() {
 function Shell({ children }) {
   const { user, logout } = useAuth();
   const { pathname } = useLocation();
+  const { me, consentOk, acceptConsent } = useFieldDuty() || {};
+  // The whole app waits for the location notice, asked at every login.
+  const body = !me
+    ? <div className="flex h-60 items-center justify-center text-muted-foreground"><Loader2 className="h-6 w-6 animate-spin" /></div>
+    : consentOk ? children : <FieldConsent onAccept={acceptConsent} onLogout={logout} />;
   return (
     <div className="min-h-[100dvh] bg-background">
       <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
@@ -52,7 +58,7 @@ function Shell({ children }) {
           </button>
         </div>
       </header>
-      <main className="mx-auto max-w-5xl px-3 pb-28 pt-3 sm:px-4">{children}</main>
+      <main className="mx-auto max-w-5xl px-3 pb-28 pt-3 sm:px-4">{body}</main>
       <nav className="fixed inset-x-0 bottom-0 z-40 border-t bg-background/95 backdrop-blur pb-[env(safe-area-inset-bottom)]" data-testid="field-tabbar">
         <div className="mx-auto grid max-w-5xl grid-cols-5">
           {TABS.map((t) => {

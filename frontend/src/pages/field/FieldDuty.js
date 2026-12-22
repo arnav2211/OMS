@@ -1,15 +1,15 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import api from "@/lib/api";
-import { toast } from "sonner";
 
 /**
- * On-duty state + location sharing for the field sales login.
- * Location is sent ONLY between Start Day and End Day (the server also refuses
- * pings when no day is open). Fixes that fail to send (no signal) are queued
- * in localStorage and sent later in one batch.
+ * Location sharing for the field sales login (company-owned phone).
+ * At every login he sees the location notice; once he accepts, the location is
+ * shared the whole time he is logged in. Fixes that fail to send (no signal)
+ * are queued in localStorage and sent later in one batch.
  */
 const FieldDutyContext = createContext(null);
 const QUEUE_KEY = "field_ping_queue";
+const CONSENT_KEY = "field_consent_token";   // the login (token) the notice was accepted for
 const SEND_EVERY_MS = 60 * 1000;      // at most one ping a minute...
 const SEND_IF_MOVED_M = 75;           // ...unless he has moved this far
 const HEARTBEAT_MS = 2 * 60 * 1000;   // fresh fix every 2 min even when standing still
@@ -47,7 +47,10 @@ export function FieldDutyProvider({ children }) {
   const [queued, setQueued] = useState(readQueue().length);
   const lastSentRef = useRef({ at: 0, pos: null });
   const battery = useRef(null);
-  const onDuty = !!me?.duty;
+  const [acceptedFor, setAcceptedFor] = useState(localStorage.getItem(CONSENT_KEY));
+  // A new login gets a new token, so the notice is asked again at every login.
+  const consentOk = !!me?.consent && !!acceptedFor && acceptedFor === localStorage.getItem("token");
+  const onDuty = consentOk;
 
   const refresh = useCallback(async () => {
     try {
@@ -101,12 +104,12 @@ export function FieldDutyProvider({ children }) {
       setLastSent(new Date());
       flush();
     } catch (e) {
-      if (e.response?.status === 409) { refresh(); return; }       // day was ended (e.g. on another phone)
+      if (e.response?.status === 409) { refresh(); return; }       // notice not accepted on the server
       const q = readQueue(); q.push(ping); writeQueue(q); setQueued(q.length);
     }
   }, [flush, refresh]);
 
-  // Share location while on duty.
+  // Share location the whole time he is logged in (after the notice).
   useEffect(() => {
     if (!onDuty) { setGps("idle"); return undefined; }
     if (!("geolocation" in navigator)) { setGps("error"); return undefined; }
@@ -129,43 +132,16 @@ export function FieldDutyProvider({ children }) {
     };
   }, [onDuty, send, flush, refresh]);
 
-  const startDay = useCallback(async () => {
-    const fix = await getFix();
-    if (!fix) {
-      toast.error("Turn on location (GPS) and allow it for this site, then try again.");
-      return false;
-    }
-    try {
-      await api.post("/field/day/start", fix);
-      lastSentRef.current = { at: Date.now(), pos: fix };
-      await refresh();
-      toast.success("Day started. Location sharing is ON.");
-      return true;
-    } catch (e) {
-      toast.error(e.response?.data?.detail || "Could not start the day");
-      return false;
-    }
-  }, [refresh]);
-
-  const endDay = useCallback(async () => {
-    const fix = await getFix(8000);
-    try {
-      await flush();
-      await api.post("/field/day/end", fix || {});
-      await refresh();
-      toast.success("Day ended. Location sharing is OFF.");
-    } catch (e) {
-      toast.error(e.response?.data?.detail || "Could not end the day");
-    }
-  }, [flush, refresh]);
-
   const acceptConsent = useCallback(async () => {
     await api.post("/field/consent");
+    const tok = localStorage.getItem("token");
+    localStorage.setItem(CONSENT_KEY, tok);
+    setAcceptedFor(tok);
     await refresh();
   }, [refresh]);
 
   return (
-    <FieldDutyContext.Provider value={{ me, refresh, onDuty, gps, lastSent, queued, startDay, endDay, acceptConsent }}>
+    <FieldDutyContext.Provider value={{ me, refresh, onDuty, consentOk, gps, lastSent, queued, acceptConsent }}>
       {children}
     </FieldDutyContext.Provider>
   );

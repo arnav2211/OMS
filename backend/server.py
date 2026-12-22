@@ -17502,9 +17502,9 @@ async def _store_pings(user: dict, pings: List[LocationPing]) -> int:
 async def location_ping(ping: LocationPing, user=Depends(get_current_user)):
     if user["role"] not in ("field_executive", "admin"):
         raise HTTPException(status_code=403, detail="Not a tracking account")
-    if user["role"] == "field_executive" and not await _open_duty(user["id"]):
-        # Location is shared only between Start Day and End Day.
-        raise HTTPException(status_code=409, detail="Off duty: tracking is off")
+    if user["role"] == "field_executive" and not _field_consented(user):
+        # Company phone: location is shared whenever he is logged in, after he accepts the notice.
+        raise HTTPException(status_code=409, detail="Location notice not accepted")
     count = await _store_pings(user, [ping])
     return {"stored": count}
 
@@ -17513,9 +17513,9 @@ async def location_ping(ping: LocationPing, user=Depends(get_current_user)):
 async def location_batch(batch: LocationBatch, user=Depends(get_current_user)):
     if user["role"] not in ("field_executive", "admin"):
         raise HTTPException(status_code=403, detail="Not a tracking account")
-    if user["role"] == "field_executive" and not await _open_duty(user["id"]):
-        # Location is shared only between Start Day and End Day.
-        raise HTTPException(status_code=409, detail="Off duty: tracking is off")
+    if user["role"] == "field_executive" and not _field_consented(user):
+        # Company phone: location is shared whenever he is logged in, after he accepts the notice.
+        raise HTTPException(status_code=409, detail="Location notice not accepted")
     count = await _store_pings(user, batch.pings)
     return {"stored": count}
 
@@ -17619,7 +17619,11 @@ async def location_staypoints(
 # FIELD SALES — duty days, visit reports, and the admin views for
 # track.mangalamagro.in (nothing here is shown inside the OMS website)
 # ════════════════════════════════════════════════════════════════════════════
-FIELD_CONSENT_VERSION = 1
+# v2 (2026-12-22): company-owned phone - location is shared the whole time he is logged in,
+# after he accepts the notice shown at every login. Start/End Day is no longer used.
+FIELD_CONSENT_VERSION = 2
+FIELD_LIVE_MIN = 15          # a fix newer than this = "live now"
+FIELD_GAP_MIN = 20           # gaps longer than this between fixes don't count as active time
 VISIT_PURPOSES = ["New lead", "Follow-up", "Order collection", "Payment collection",
                   "Sample / demo", "Complaint / service", "Other"]
 VISIT_OUTCOMES = ["Order received", "Interested", "Call back later", "Payment collected",
@@ -17658,6 +17662,32 @@ async def _open_duty(uid: str):
     return await db.field_duty.find_one({"user_id": uid, "ended_at": None}, {"_id": 0})
 
 
+def _field_consented(user) -> bool:
+    return (user.get("field_consent") or {}).get("version") == FIELD_CONSENT_VERSION
+
+
+async def _field_activity(uid: str, day: str) -> dict:
+    """Work time from the location fixes themselves: first and last fix of the day,
+    and active hours (gaps over FIELD_GAP_MIN, e.g. app closed, are left out)."""
+    start, end = _ist_day_bounds(day)
+    ts = [p["ts"] async for p in db.locations.find({"user_id": uid, "ts": {"$gte": start, "$lt": end}},
+                                                    {"_id": 0, "ts": 1}).sort("ts", 1)]
+    if not ts:
+        return {"first": None, "last": None, "hours": 0.0, "live": False, "periods": []}
+    secs, periods, a, prev = 0.0, [], ts[0], ts[0]
+    for t in ts[1:]:
+        gap = (_parse_iso(t) - _parse_iso(prev)).total_seconds()
+        if gap <= FIELD_GAP_MIN * 60:
+            secs += gap
+        else:
+            periods.append({"started_at": a, "ended_at": prev})
+            a = t
+        prev = t
+    live = (datetime.now(timezone.utc) - _parse_iso(ts[-1])).total_seconds() <= FIELD_LIVE_MIN * 60
+    periods.append({"started_at": a, "ended_at": None if live else prev})
+    return {"first": ts[0], "last": ts[-1], "hours": round(secs / 3600, 1), "live": live, "periods": periods}
+
+
 def _geo_dict(g: Optional[FieldGeo]):
     if not g or g.lat is None or g.lng is None:
         return None
@@ -17693,7 +17723,7 @@ async def field_me(user=Depends(get_current_user)):
         {"user_id": user["id"], "next_follow_up": {"$ne": None, "$lte": today}, "follow_up_done": {"$ne": True}},
         {"_id": 0}).sort("next_follow_up", 1).to_list(50)
     return {
-        "consent": (user.get("field_consent") or {}).get("version") == FIELD_CONSENT_VERSION,
+        "consent": _field_consented(user),
         "consent_at": (user.get("field_consent") or {}).get("at"),
         "duty": await _open_duty(user["id"]),
         "today": {"date": today, "visits": visits, "orders": len(orders),
@@ -17709,6 +17739,9 @@ async def field_consent(user=Depends(get_current_user)):
     _require_field(user)
     at = datetime.now(timezone.utc).isoformat()
     await db.users.update_one({"id": user["id"]}, {"$set": {"field_consent": {"version": FIELD_CONSENT_VERSION, "at": at}}})
+    # Asked at every login; each acceptance is kept.
+    await db.field_consent_log.insert_one({"user_id": user["id"], "username": user.get("username"),
+                                           "version": FIELD_CONSENT_VERSION, "at": at})
     await _sec_log("field_consent", username=user.get("username"))
     return {"ok": True, "at": at}
 
@@ -17716,7 +17749,7 @@ async def field_consent(user=Depends(get_current_user)):
 @api_router.post("/field/day/start")
 async def field_day_start(geo: FieldGeo, user=Depends(get_current_user)):
     _require_field(user)
-    if (user.get("field_consent") or {}).get("version") != FIELD_CONSENT_VERSION:
+    if not _field_consented(user):
         raise HTTPException(status_code=400, detail="Please accept the location notice first")
     open_d = await _open_duty(user["id"])
     if open_d:
@@ -17784,15 +17817,15 @@ async def field_visit_create(v: VisitIn, user=Depends(get_current_user)):
     _require_field(user)
     cid, name = await _visit_customer(user, v)
     now = datetime.now(timezone.utc).isoformat()
-    duty = await _open_duty(user["id"])
+    tracked = _field_consented(user)
     doc = {"id": str(uuid.uuid4()), "user_id": user["id"], "user_name": user.get("name", ""),
            "date": _ist_today(), "at": now, "customer_id": cid, "customer_name": name,
            "contact_phone": v.contact_phone.strip(), "purpose": v.purpose, "outcome": v.outcome,
            "notes": v.notes.strip(), "next_follow_up": v.next_follow_up or None, "follow_up_done": False,
            "photos": [p for p in v.photos if isinstance(p, str)][:6], "order_value": v.order_value,
-           "geo": _geo_dict(v.geo), "on_duty": bool(duty), "duty_id": (duty or {}).get("id")}
+           "geo": _geo_dict(v.geo), "on_duty": tracked}
     await db.field_visits.insert_one(doc)
-    if doc["geo"] and duty:
+    if doc["geo"] and tracked:
         await _store_pings(user, [LocationPing(**{**doc["geo"], "ts": now})])
     # Logging a visit for a customer closes his older follow-ups with them.
     if cid:
@@ -17836,8 +17869,9 @@ async def track_team(admin=Depends(require_admin)):
     out = []
     async for u in db.users.find({"role": "field_executive"}, {"_id": 0, "id": 1, "name": 1, "username": 1, "active": 1}):
         last = await db.locations.find({"user_id": u["id"]}, {"_id": 0}).sort("ts", -1).limit(1).to_list(1)
-        duty = await _open_duty(u["id"])
-        out.append({**u, "last_fix": last[0] if last else None, "duty": duty,
+        act = await _field_activity(u["id"], today)
+        out.append({**u, "last_fix": last[0] if last else None, "live": act["live"], "first_today": act["first"],
+                    "hours_today": act["hours"],
                     "visits_today": await db.field_visits.count_documents({"user_id": u["id"], "date": today}),
                     "km_today": await _day_distance_km(u["id"], start, end)})
     return out
@@ -17850,17 +17884,18 @@ async def track_day(user_id: str, date: Optional[str] = None, admin=Depends(requ
     points = await db.locations.find({"user_id": user_id, "ts": {"$gte": start, "$lt": end}},
                                      {"_id": 0, "lat": 1, "lng": 1, "accuracy": 1, "ts": 1, "speed": 1, "battery": 1}
                                      ).sort("ts", 1).to_list(20000)
-    duties = await db.field_duty.find({"user_id": user_id, "date": date}, {"_id": 0}).sort("started_at", 1).to_list(20)
+    act = await _field_activity(user_id, date)
+    duties = act["periods"]
     visits = await db.field_visits.find({"user_id": user_id, "date": date}, {"_id": 0}).sort("at", 1).to_list(200)
     stays = (await location_staypoints(user_id, date=date, admin=admin))["stay_points"]
-    return {"date": date, "points": points, "duties": duties, "visits": visits, "stay_points": stays,
+    return {"date": date, "points": points, "duties": duties, "active_hours": act["hours"], "visits": visits, "stay_points": stays,
             "km": await _day_distance_km(user_id, start, end)}
 
 
 @api_router.get("/track/summary")
 async def track_summary(date_from: Optional[str] = None, date_to: Optional[str] = None,
                         user_id: Optional[str] = None, admin=Depends(require_admin)):
-    """Day-by-day report per field user: duty hours, km, visits by outcome, orders, PIs."""
+    """Day-by-day report per field user: active hours (from location fixes), km, visits by outcome, orders, PIs."""
     date_to = date_to or _ist_today()
     date_from = date_from or (datetime.strptime(date_to, "%Y-%m-%d") - timedelta(days=6)).strftime("%Y-%m-%d")
     users = await db.users.find({"role": "field_executive", **({"id": user_id} if user_id else {})},
@@ -17875,12 +17910,7 @@ async def track_summary(date_from: Optional[str] = None, date_to: Optional[str] 
         day = d.strftime("%Y-%m-%d")
         start, end = _ist_day_bounds(day)
         for u in users:
-            duties = await db.field_duty.find({"user_id": u["id"], "date": day}, {"_id": 0}).to_list(20)
-            mins = 0.0
-            for x in duties:
-                a = _parse_iso(x["started_at"])
-                b = _parse_iso(x["ended_at"]) if x.get("ended_at") else now
-                mins += max(0.0, (b - a).total_seconds() / 60)
+            act = await _field_activity(u["id"], day)
             visits = await db.field_visits.find({"user_id": u["id"], "date": day},
                                                 {"_id": 0, "outcome": 1, "purpose": 1}).to_list(500)
             orders = await db.orders.find({"telecaller_id": u["id"], "created_at": {"$gte": start, "$lt": end}},
@@ -17890,10 +17920,8 @@ async def track_summary(date_from: Optional[str] = None, date_to: Optional[str] 
             for v in visits:
                 outcomes[v.get("outcome") or "Other"] = outcomes.get(v.get("outcome") or "Other", 0) + 1
             rows.append({"date": day, "user_id": u["id"], "name": u["name"],
-                         "first_start": min((x["started_at"] for x in duties), default=None),
-                         "last_end": max((x.get("ended_at") or "" for x in duties), default=None) or None,
-                         "on_duty_now": any(not x.get("ended_at") for x in duties),
-                         "duty_hours": round(mins / 60, 1), "km": await _day_distance_km(u["id"], start, end),
+                         "first_start": act["first"], "last_end": act["last"], "on_duty_now": act["live"],
+                         "duty_hours": act["hours"], "km": await _day_distance_km(u["id"], start, end),
                          "visits": len(visits), "outcomes": outcomes, "orders": len(orders),
                          "order_value": round(sum(o.get("grand_total") or 0 for o in orders), 2), "pis": pis})
         d += timedelta(days=1)

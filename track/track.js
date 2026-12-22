@@ -67,7 +67,7 @@
     $("#out").onclick = logout;
     map = null;
     try { team = await api("/track/team"); } catch (e) { toast(e.message); team = []; }
-    if (!sel && team.length) sel = (team.find((u) => u.duty) || team[0]).id;
+    if (!sel && team.length) sel = (team.find((u) => u.live) || team[0]).id;
     ({ live: liveView, route: routeView, report: reportView, visits: visitsView })[tab]();
   }
 
@@ -80,12 +80,12 @@
 
   function personCard(u) {
     const f = u.last_fix;
-    const stale = f && Date.now() - new Date(f.ts).getTime() > 15 * 60000;
-    const st = u.duty ? (stale ? `<span class="pill warn">On duty · no signal ${ago(f.ts)}</span>` : `<span class="pill on">On duty since ${hm(u.duty.started_at)}</span>`) : `<span class="pill off">Off duty</span>`;
+    const st = u.live ? `<span class="pill on">Live · out since ${hm(u.first_today)}</span>`
+      : u.first_today ? `<span class="pill warn">No signal since ${hm(f.ts)}</span>` : `<span class="pill off">Not seen today</span>`;
     return `<div class="person ${sel === u.id ? "sel" : ""}" data-id="${u.id}">
-      <div class="av ${u.duty ? "on" : ""}">${esc(initials(u.name))}</div>
+      <div class="av ${u.live ? "on" : ""}">${esc(initials(u.name))}</div>
       <div style="flex:1;min-width:0"><b>${esc(u.name)}</b><div>${st}</div>
-      <div class="muted">Last seen ${f ? ago(f.ts) : "never"}${f && f.battery != null ? ` · 🔋${f.battery}%` : ""} · ${u.visits_today} visits · ${u.km_today} km today</div></div></div>`;
+      <div class="muted">Last seen ${f ? ago(f.ts) : "never"}${f && f.battery != null ? ` · 🔋${f.battery}%` : ""} · ${u.visits_today} visits · ${u.km_today} km · ${u.hours_today} h today</div></div></div>`;
   }
 
   // ── Live ───────────────────────────────────────────────────────────────
@@ -107,8 +107,8 @@
       team.forEach((u) => {
         const f = u.last_fix; if (!f) return;
         pts.push([f.lat, f.lng]);
-        const m = L.marker([f.lat, f.lng], { icon: pin(u.duty ? "#16a34a" : "#94a3b8", initials(u.name)) }).addTo(layer);
-        m.bindPopup(`<b>${esc(u.name)}</b><br>${u.duty ? "On duty" : "Off duty"} · ${ago(f.ts)}<br>${f.accuracy ? "±" + Math.round(f.accuracy) + " m" : ""}${f.battery != null ? " · 🔋" + f.battery + "%" : ""}<br><a target="_blank" rel="noopener" href="https://www.google.com/maps?q=${f.lat},${f.lng}">Open in Google Maps</a>`);
+        const m = L.marker([f.lat, f.lng], { icon: pin(u.live ? "#16a34a" : "#94a3b8", initials(u.name)) }).addTo(layer);
+        m.bindPopup(`<b>${esc(u.name)}</b><br>${u.live ? "Live" : "Last seen"} · ${ago(f.ts)}<br>${f.accuracy ? "±" + Math.round(f.accuracy) + " m" : ""}${f.battery != null ? " · 🔋" + f.battery + "%" : ""}<br><a target="_blank" rel="noopener" href="https://www.google.com/maps?q=${f.lat},${f.lng}">Open in Google Maps</a>`);
         if (f.accuracy && f.accuracy < 500) L.circle([f.lat, f.lng], { radius: f.accuracy, color: "#16a34a", weight: 1, fillOpacity: 0.08 }).addTo(layer);
       });
       if (!fitted && pts.length) { map.fitBounds(pts, { maxZoom: 15, padding: [40, 40] }); fitted = true; }
@@ -132,10 +132,10 @@
     if (!sel) { $("#sum").textContent = "No field logins yet."; return; }
     let d;
     try { d = await api(`/track/day/${sel}?date=${day}`); } catch (e) { $("#sum").textContent = e.message; return; }
-    const hours = d.duties.reduce((a, x) => a + ((x.ended_at ? new Date(x.ended_at) : new Date()) - new Date(x.started_at)) / 3600000, 0);
-    $("#sum").innerHTML = `<div class="stats"><div><b>${hours.toFixed(1)}</b><span>Duty hours</span></div><div><b>${d.km}</b><span>Km</span></div>
+    const hours = d.active_hours || 0;
+    $("#sum").innerHTML = `<div class="stats"><div><b>${hours.toFixed(1)}</b><span>Active hours</span></div><div><b>${d.km}</b><span>Km</span></div>
       <div><b>${d.visits.length}</b><span>Visits</span></div><div><b>${d.stay_points.length}</b><span>Stops</span></div></div>
-      ${d.duties.map((x) => `<div class="muted">Duty ${hm(x.started_at)} → ${x.ended_at ? hm(x.ended_at) : "<b>still on</b>"}</div>`).join("") || `<div class="muted">No duty started this day.</div>`}`;
+      ${d.duties.map((x) => `<div class="muted">Active ${hm(x.started_at)} → ${x.ended_at ? hm(x.ended_at) : "<b>live now</b>"}</div>`).join("") || `<div class="muted">No location received this day.</div>`}`;
     layer.clearLayers();
     const line = d.points.filter((p) => !p.accuracy || p.accuracy <= 150).map((p) => [p.lat, p.lng]);
     if (line.length > 1) L.polyline(line, { color: "#0f766e", weight: 4, opacity: 0.8 }).addTo(layer);
@@ -181,8 +181,8 @@
         reportView.rows = rows;
         if (!rows.length) { $("#out").innerHTML = `<div class="empty">No field activity in this period.</div>`; return; }
         const tot = rows.reduce((a, r) => ({ h: a.h + r.duty_hours, km: a.km + r.km, v: a.v + r.visits, o: a.o + r.orders, val: a.val + r.order_value, p: a.p + r.pis }), { h: 0, km: 0, v: 0, o: 0, val: 0, p: 0 });
-        $("#out").innerHTML = `<table><thead><tr><th>Date</th><th>Name</th><th>Start</th><th>End</th><th>Hours</th><th>Km</th><th>Visits</th><th>Outcomes</th><th>Orders</th><th>Order value</th><th>PIs</th></tr></thead><tbody>
-          ${rows.map((r) => `<tr><td>${dmy(r.date)}</td><td>${esc(r.name)}</td><td>${hm(r.first_start)}</td><td>${r.on_duty_now ? '<span class="pill on">on duty</span>' : hm(r.last_end)}</td>
+        $("#out").innerHTML = `<table><thead><tr><th>Date</th><th>Name</th><th>First seen</th><th>Last seen</th><th>Active h</th><th>Km</th><th>Visits</th><th>Outcomes</th><th>Orders</th><th>Order value</th><th>PIs</th></tr></thead><tbody>
+          ${rows.map((r) => `<tr><td>${dmy(r.date)}</td><td>${esc(r.name)}</td><td>${hm(r.first_start)}</td><td>${r.on_duty_now ? '<span class="pill on">live</span>' : hm(r.last_end)}</td>
             <td>${r.duty_hours}</td><td>${r.km}</td><td>${r.visits}</td>
             <td>${Object.entries(r.outcomes).map(([k, n]) => `<span class="oc ${ocClass(k)}">${esc(k)} ${n}</span>`).join(" ")}</td>
             <td>${r.orders}</td><td>${inr(r.order_value)}</td><td>${r.pis}</td></tr>`).join("")}
@@ -193,8 +193,8 @@
     ["#f", "#t", "#who"].forEach((s) => ($(s).onchange = load));
     $("#csv").onclick = () => {
       const rows = reportView.rows || [];
-      const head = ["Date", "Name", "Start", "End", "Hours", "Km", "Visits", "Outcomes", "Orders", "Order value", "PIs"];
-      const lines = [head].concat(rows.map((r) => [r.date, r.name, hm(r.first_start), r.on_duty_now ? "on duty" : hm(r.last_end), r.duty_hours, r.km, r.visits,
+      const head = ["Date", "Name", "First seen", "Last seen", "Active hours", "Km", "Visits", "Outcomes", "Orders", "Order value", "PIs"];
+      const lines = [head].concat(rows.map((r) => [r.date, r.name, hm(r.first_start), r.on_duty_now ? "live" : hm(r.last_end), r.duty_hours, r.km, r.visits,
         Object.entries(r.outcomes).map(([k, n]) => `${k} ${n}`).join("; "), r.orders, r.order_value, r.pis]));
       const csv = lines.map((l) => l.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
       const a = document.createElement("a");
@@ -222,7 +222,7 @@
           <div class="muted">${esc(v.purpose)}${v.contact_phone ? " · " + esc(v.contact_phone) : ""}${v.order_value ? " · " + inr(v.order_value) : ""}${v.next_follow_up ? " · follow-up " + esc(v.next_follow_up) + (v.follow_up_done ? " ✓" : "") : ""}</div>
           ${v.notes ? `<div style="margin-top:4px;white-space:pre-wrap">${esc(v.notes)}</div>` : ""}
           ${v.photos && v.photos.length ? `<div class="ph">${v.photos.map(photo).join("")}</div>` : ""}
-          <div class="muted" style="margin-top:4px">${v.geo ? `📍 <a target="_blank" rel="noopener" href="https://www.google.com/maps?q=${v.geo.lat},${v.geo.lng}">Checked in here</a> (±${Math.round(v.geo.accuracy || 0)} m)` : "No location"}${v.on_duty ? "" : " · logged while off duty"}</div></div>`).join("") : `<div class="empty">No visits in this period.</div>`;
+          <div class="muted" style="margin-top:4px">${v.geo ? `📍 <a target="_blank" rel="noopener" href="https://www.google.com/maps?q=${v.geo.lat},${v.geo.lng}">Checked in here</a> (±${Math.round(v.geo.accuracy || 0)} m)` : "No location"}${v.on_duty ? "" : " · logged before location notice"}</div></div>`).join("") : `<div class="empty">No visits in this period.</div>`;
       } catch (e) { $("#out").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
     };
     ["#f", "#t", "#who", "#oc"].forEach((s) => ($(s).onchange = load));
