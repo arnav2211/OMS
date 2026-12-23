@@ -15070,12 +15070,13 @@ async def _spapi_build_order(o: dict) -> dict:
 # ── Easy Ship pickup watch (Telegram) ──────────────────────────────────────────
 # Amazon's pickup person sometimes collects the parcel without scanning it; the order then
 # stays "PendingPickUp" and Amazon cancels it the night after the ship-by date (AM-0318/20/21,
-# 24 Oct 2026) - the order is lost and the parcel with it. So on the ship-by day we alert at
-# 7, 8, 9 and 10 pm, and on the next day (the day it gets cancelled) every hour 11 am - 7 pm,
+# 24 Oct 2026) - the order is lost and the parcel with it. So on the ship-by day we alert every
+# half hour from 3 pm to 10:30 pm, and on the next day (the day it gets cancelled) every hour 11 am - 7 pm,
 # until Amazon shows it picked up. Telegram bot token and chat id(s) come from the .env.
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_IDS = [c.strip() for c in os.environ.get("TELEGRAM_CHAT_IDS", os.environ.get("TELEGRAM_CHAT_ID", "")).split(",") if c.strip()]
-PICKUP_ALERT_HOURS_DUE = [19, 20, 21, 22]                 # ship-by day
+PICKUP_ALERT_HOURS_DUE = list(range(15, 23))             # ship-by day: every half hour 3:00 pm - 10:30 pm
+                                                          # (user, 23 Dec 2026: parcels sat un-picked till 6:15 pm with no alert)
 PICKUP_ALERT_HOURS_LAST = list(range(11, 20))             # the next day, 11 am - 7 pm
 
 
@@ -15137,8 +15138,9 @@ async def _pickup_watch_tick(force: bool = False, alerts: bool = True) -> dict:
     due, last = await _pickup_watch_list(now)
     sent = []
     day = now.strftime("%Y-%m-%d")
+    slot = f"{hour:02d}{'30' if now.minute >= 30 else '00'}"
     if alerts and (hour in PICKUP_ALERT_HOURS_DUE or force) and due:
-        key = f"due|{day}|{hour}"
+        key = f"due|{day}|{slot}"
         if force or await db.pickup_alerts.find_one({"key": key}) is None:
             text = ("⚠️ <b>Amazon pickup NOT updated</b> - ship-by is TODAY\n"
                     f"{len(due)} Easy Ship parcel(s) still show as not picked up on Amazon:\n\n"
@@ -15172,7 +15174,7 @@ async def _pickup_watch_tick(force: bool = False, alerts: bool = True) -> dict:
         if today_n and hour >= 9:          # the moment the last one of the day is picked up
             msgs.append((f"allpicked|{day}", f"✅ <b>All picked up - {now.strftime('%d %b')}</b>\n"
                          f"All {today_n} Easy Ship parcel(s) due today are picked up on Amazon. Nothing remaining."))
-        if alerts and (hour == PICKUP_ALERT_HOURS_DUE[0] or force):      # 7 pm double confirmation
+        if alerts and (hour == 19 or force):      # 7 pm double confirmation
             msgs.append((f"daily|{day}", (f"✅ <b>7 pm check - {now.strftime('%d %b')}</b>\nConfirmed: all {today_n} Easy Ship parcel(s) "
                                           "due today are picked up on Amazon.") if today_n else
                                          f"✅ <b>7 pm check - {now.strftime('%d %b')}</b>\nNo Easy Ship parcel was due today."))
@@ -15211,7 +15213,7 @@ async def _pickup_watch_loop():
     while True:
         try:
             now = datetime.now(IST)
-            if now.minute < 10 and now.hour in set(PICKUP_ALERT_HOURS_DUE + PICKUP_ALERT_HOURS_LAST):
+            if now.minute % 30 < 10 and now.hour in set(PICKUP_ALERT_HOURS_DUE + PICKUP_ALERT_HOURS_LAST):
                 try:
                     await _spapi_sync()          # fresh Amazon statuses before deciding
                 except Exception as e:
