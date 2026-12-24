@@ -11332,6 +11332,74 @@ def _sm_slip_jpg(label: bytes) -> Optional[bytes]:
     return buf.getvalue()
 
 
+def _split_label_sheet(im) -> list:
+    """One image per label. A multi-box (MPS) shipment comes as one page with a label per box side by
+    side (CS-2497: Box 1/2 and Box 2/2); each must get its own quarter of the print sheet, never share one.
+    Splits on fully white columns, then rows, between bordered labels; pieces under a fifth of the
+    sheet are not split off (they are whitespace inside one label)."""
+    from PIL import ImageOps
+    g = ImageOps.invert(im.convert("L")).point(lambda v: 255 if v > 40 else 0)
+    box = g.getbbox()
+    if not box:
+        return []
+    im, g = im.crop(box), g.crop(box)
+
+    def runs(prof, size):
+        # content runs along one axis, separated by white gaps at least 1.5% of the size
+        gap_min = max(4, int(size * 0.015))
+        out, start, white = [], None, 0
+        for i, v in enumerate(prof):
+            if v:
+                if start is None:
+                    start = i
+                white = 0
+            elif start is not None:
+                white += 1
+                if white >= gap_min:
+                    out.append((start, i - white + 1))
+                    start, white = None, 0
+        if start is not None:
+            out.append((start, len(prof)))
+        return out
+
+    def split(img, gimg, depth=0):
+        w, h = img.size
+        px = gimg.load()
+        cols = [any(px[x, y] for y in range(0, h, 2)) for x in range(w)]
+        cr = [r for r in runs(cols, w) if r[1] - r[0] >= w * 0.2]
+        if len(cr) > 1:
+            return [p for a, b in cr for p in split(img.crop((a, 0, b, h)), gimg.crop((a, 0, b, h)), depth + 1)]
+        rows = [any(px[x, y] for x in range(0, w, 2)) for y in range(h)]
+        rr = [r for r in runs(rows, h) if r[1] - r[0] >= h * 0.2]
+        if len(rr) > 1 and depth < 3:
+            return [p for a, b in rr for p in split(img.crop((0, a, w, b)), gimg.crop((0, a, w, b)), depth + 1)]
+        return [img]
+
+    try:
+        pieces = split(im, g)
+    except Exception as e:
+        logging.warning(f"label split: {e}")
+        pieces = [im]
+    return pieces
+
+
+def _label_pieces(label: bytes) -> list:
+    """Every label in a courier label file (all pages, every box) as its own trimmed JPEG."""
+    from PIL import Image
+    pages = _pdf_pages_jpg(label, max_pages=20) if label[:4] == b"%PDF" else [label]
+    out = []
+    for pg in pages or []:
+        im = Image.open(io.BytesIO(pg)).convert("RGB")
+        for piece in _split_label_sheet(im):
+            pad = 20
+            canvas = Image.new("RGB", (piece.width + 2 * pad, piece.height + 2 * pad), "white")
+            canvas.paste(piece, (pad, pad))
+            buf = io.BytesIO()
+            canvas.save(buf, "JPEG", quality=90)
+            out.append(buf.getvalue())
+    return out
+
+
 @api_router.get("/shipmozo/check/{pincode}")
 async def shipmozo_check(pincode: str, weight: float = 1.0, cod: bool = False, user=Depends(get_current_user)):
     pincode = pincode.strip()
@@ -14095,15 +14163,16 @@ async def shipments_labels(ids: str, token: str = "", user=None):
         elif (o.get("shipmozo_shipment") or {}).get("awb"):
             try:
                 # the courier's label sits in one corner of an A4 page: trim it and share pages, four up
-                jpg = _sm_slip_jpg(await _sm_label_bytes(o["shipmozo_shipment"]))
-                quarter.append(jpg) if jpg else missing.append(num)
+                # one label per quarter: a multi-box label file is split into its boxes
+                jpgs = _label_pieces(await _sm_label_bytes(o["shipmozo_shipment"]))
+                quarter.extend(jpgs) if jpgs else missing.append(num)
             except Exception as e:
                 logging.warning(f"shipmozo label: {e}")
                 missing.append(num)
         elif (o.get("xpressbees_shipment") or {}).get("awb"):
             try:
-                jpg = _sm_slip_jpg(await _xb_label_bytes(o["xpressbees_shipment"]))
-                quarter.append(jpg) if jpg else missing.append(num)
+                jpgs = _label_pieces(await _xb_label_bytes(o["xpressbees_shipment"]))
+                quarter.extend(jpgs) if jpgs else missing.append(num)
             except Exception as e:
                 logging.warning(f"xpressbees label: {e}")
                 missing.append(num)
