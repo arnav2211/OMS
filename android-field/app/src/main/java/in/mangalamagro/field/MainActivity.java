@@ -536,10 +536,10 @@ public class MainActivity extends Activity {
             cameraUri = null;
             boolean images = false;
             for (String t : params.getAcceptTypes()) if (t == null || t.isEmpty() || t.startsWith("image")) images = true;
-            if (images && Build.VERSION.SDK_INT >= 29) {
+            if (images) {
                 try {
                     ContentValues cv = new ContentValues();
-                    cv.put(MediaStore.Images.Media.DISPLAY_NAME, "visit_" + System.currentTimeMillis() + ".jpg");
+                    cv.put(MediaStore.Images.Media.DISPLAY_NAME, "photo_" + System.currentTimeMillis() + ".jpg");
                     cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
                     cameraUri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
                     Intent cam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
@@ -547,6 +547,14 @@ public class MainActivity extends Activity {
                     cam.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                     extra.add(cam);
                 } catch (Exception ignored) { cameraUri = null; }
+            }
+            // capture="environment" on the page = the Camera button: open the camera straight away
+            // (packing team, 24 Dec 2026: the camera button was opening the file manager)
+            if (images && params.isCaptureEnabled() && !extra.isEmpty()) {
+                try {
+                    startActivityForResult(extra.get(0), REQ_FILE);
+                    return true;
+                } catch (ActivityNotFoundException ignored) { /* no camera app: fall back to the chooser */ }
             }
             Intent chooser = Intent.createChooser(pick, "Add photo");
             if (!extra.isEmpty()) chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, extra.toArray(new Intent[0]));

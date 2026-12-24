@@ -1,7 +1,7 @@
 {
-  "versionCode": 6,
-  "versionName": "1.5",
+  "versionCode": 7,
+  "versionName": "1.6",
   "url": "https://track.mangalamagro.in/field.apk",
-  "sha256": "aab6e0cac553983ce90679025e90573fea4fc65f64e0086074c340e3d22b703f",
-  "notes": "Quieter: no Location sharing notification text or status-bar icon"
+  "sha256": "339520e8a88ad19a606b9aa24de08cf707baee38a72439ee665d51c27dc1359c",
+  "notes": "Camera button opens the camera directly"
 }
