@@ -15513,6 +15513,7 @@ async def _spapi_shipby_alerts(now: datetime) -> list:
     horizon = (now + timedelta(hours=SPAPI_WARN_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     pending = await db.amazon_orders.find({
         "source": "sp_api", "status": {"$in": ["new", "packaging", "packed"]},
+        "ship_type": {"$ne": "self_ship"},         # no buzzer for self-ship orders (user, 24 Dec 2026)
         "latest_ship_date": {"$nin": ["", None], "$lte": horizon},
     }, {"_id": 0}).to_list(200)
     if not pending:
