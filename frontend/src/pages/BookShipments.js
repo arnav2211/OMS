@@ -920,6 +920,14 @@ export default function BookShipments() {
                                 {ownIdx < 0 && <option value="own">{r.error ? `${r.courier}: ${r.error}` : r.courier === "DTDC" ? `DTDC ${r.preview?.series || ""}` : `${r.courier} - ${r.choice?.name || r.choice?.service || "pick"}`}</option>}
                                 {r.all.map((x, i) => <option key={i} value={String(i)}>{optLabel(x, i)}{i === ownIdx ? " (on order)" : ""}</option>)}
                               </select>
+                              {cur === 0 ? (
+                                <Badge className="ml-1.5 bg-emerald-600 text-white text-[10px] px-1 py-0 align-middle" data-testid={`ship-review-cheapest-${o.id}`}>CHEAPEST</Badge>
+                              ) : r.all[0] && (
+                                <button type="button" className="block text-[10px] text-emerald-700 dark:text-emerald-400 underline mt-0.5"
+                                        onClick={() => pickRowOption(o, r.all[0])} data-testid={`ship-review-use-cheapest-${o.id}`}>
+                                  cheapest: {r.all[0].carrier}{r.all[0].service ? ` - ${r.all[0].service}` : ""} {inr(r.all[0].total)}
+                                </button>
+                              )}
                               {r.sw && (r.sw.loading ? <div className="text-[10px] text-muted-foreground mt-0.5 flex items-center gap-1"><Loader2 className="w-3 h-3 animate-spin" /> checking {r.sw.courier}…</div>
                                 : r.sw.error ? <div className="text-[10px] text-destructive mt-0.5">{r.sw.error}</div>
                                 : <div className="text-[10px] text-violet-700 dark:text-violet-300 mt-0.5" data-testid={`ship-review-switch-${o.id}`}>courier changes to {r.sw.courier} when you book</div>)}
@@ -980,7 +988,7 @@ export default function BookShipments() {
               This buys {reviewRows.length} real shipment{reviewRows.length === 1 ? "" : "s"} for about <b>{inr(reviewTotal)}</b> in total and schedules pickups. Amazon fares are shown with 18% GST added.
             </p>
           </div>
-          <DialogFooter>
+          <DialogFooter className="sticky bottom-0 -mx-6 -mb-6 px-6 py-3 border-t bg-background z-10">
             <Button variant="outline" onClick={() => setReview(null)} disabled={bulkBusy === "book"}>Cancel</Button>
             <Button onClick={confirmBulk} disabled={!reviewReady || bulkBusy === "book"} data-testid="ship-review-confirm">
               {bulkBusy === "book" ? <><Loader2 className="w-4 h-4 mr-1 animate-spin" /> Booking…</> : `Book ${reviewRows.length} — ${inr(reviewTotal)}`}
@@ -1138,7 +1146,7 @@ export default function BookShipments() {
             </p>
           </div>
 
-          <DialogFooter>
+          <DialogFooter className="sticky bottom-0 -mx-6 -mb-6 px-6 py-3 border-t bg-background z-10">
             <Button variant="outline" onClick={closeConfirm} disabled={booking}>Cancel</Button>
             <Button onClick={doBook} disabled={booking || (confirm?.courier !== "DTDC" && !choice)} data-testid="ship-confirm-book">
               {booking ? <><Loader2 className="w-4 h-4 mr-1 animate-spin" /> Booking…</>
