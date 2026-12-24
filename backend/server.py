@@ -10508,7 +10508,7 @@ def _origin(default) -> str:
     return _QUOTE_ORIGIN.get() or str(default or "")
 
 
-async def _compare_shiprocket(pincode: str, weight: float, cod: bool) -> list:
+async def _compare_shiprocket(pincode: str, weight: float, cod: bool, declared: float = 0) -> list:
     if not (SHIPROCKET["email"] and SHIPROCKET["password"]):
         return [{"carrier": "Shiprocket", "service": "", "serviceable": None, "note": "Not configured on the server"}]
     try:
@@ -10516,7 +10516,8 @@ async def _compare_shiprocket(pincode: str, weight: float, cod: bool) -> list:
         async with httpx.AsyncClient(timeout=25) as c:
             r = await c.get("https://apiv2.shiprocket.in/v1/external/courier/serviceability/",
                             params={"pickup_postcode": _origin(SHIPROCKET["pickup_pincode"]), "delivery_postcode": pincode,
-                                    "weight": weight, "cod": 1 if cod else 0},
+                                    "weight": weight, "cod": 1 if cod else 0,
+                                    **({"declared_value": int(declared)} if declared else {})},
                             headers={"Authorization": f"Bearer {token}"})
         data = (r.json() or {}).get("data") or {}
         rows = data.get("available_courier_companies") or []
@@ -10524,13 +10525,16 @@ async def _compare_shiprocket(pincode: str, weight: float, cod: bool) -> list:
             return [{"carrier": "Shiprocket", "service": "", "serviceable": False,
                      "note": "No Shiprocket courier serves this pincode"}]
         out = []
-        for x in sorted(rows, key=lambda x: float(x.get("rate") or 0))[:6]:
+        for x in sorted(rows, key=_sr_total)[:6]:
+            cov = float(x.get("coverage_charges") or 0)
             out.append({"carrier": "Shiprocket", "service": x.get("courier_name") or "", "courier_id": x.get("courier_company_id"),
-                        "serviceable": True, "total": round(float(x.get("rate") or 0), 2),
+                        "serviceable": True, "total": _sr_total(x),
+                        "coverage_charge": cov or None,
                         "gst_note": "GST included", "eta": x.get("etd") or "",
                         "pickup": f"same day if booked before {x.get('cutoff_time')}" if x.get("cutoff_time") else "",
                         "rto_charges": x.get("rto_charges"),
-                        "note": f"rating {x.get('rating')}" if x.get("rating") else "",
+                        "note": ", ".join(filter(None, [f"rating {x.get('rating')}" if x.get("rating") else "",
+                                                        f"incl. ₹{cov:.2f} value coverage" if cov else ""])),
                         "cod_charge": x.get("cod_charges") if cod else None})
         return out
     except Exception as e:
@@ -10669,6 +10673,18 @@ async def _sr_call(method: str, path: str, **kw) -> tuple:
         return r.status_code, {"raw": r.text[:400]}
 
 
+def _sr_total(x: dict) -> float:
+    """What Shiprocket really debits: 'rate' leaves out the coverage (value) charge it adds for
+    high-value parcels - CS-2497 quoted 555.52, debited 676.94 = 555.52 + 121.42 coverage (24 Dec 2026)."""
+    t = 0.0
+    for k in ("rate", "coverage_charges", "other_charges", "entry_tax"):
+        try:
+            t += float(x.get(k) or 0)
+        except (TypeError, ValueError):
+            pass
+    return round(t, 2)
+
+
 async def _sr_couriers(pincode: str, weight: float, cod: bool, declared: float = 0) -> list:
     params = {"pickup_postcode": SHIPROCKET["pickup_pincode"], "delivery_postcode": pincode,
               "weight": weight, "cod": 1 if cod else 0}
@@ -10677,7 +10693,7 @@ async def _sr_couriers(pincode: str, weight: float, cod: bool, declared: float =
     code, data = await _sr_call("GET", "/courier/serviceability/", params=params)
     rows = ((data or {}).get("data") or {}).get("available_courier_companies") or []
     out = [{"courier_id": x.get("courier_company_id"), "name": x.get("courier_name") or "",
-            "rate": round(float(x.get("rate") or 0), 2), "freight": x.get("freight_charge"),
+            "rate": _sr_total(x), "freight": x.get("freight_charge"), "coverage": x.get("coverage_charges") or 0,
             "cod_charges": x.get("cod_charges"), "etd": x.get("etd") or "",
             "days": x.get("estimated_delivery_days"), "rating": x.get("rating"),
             "surface": bool(x.get("is_surface")), "min_weight": x.get("min_weight"),
@@ -14095,9 +14111,16 @@ async def rates_compare(pincode: str, weight: float = 1.0, cod: bool = False, or
         raise HTTPException(status_code=400, detail="Enter a 6-digit pincode")
     weight = max(0.05, float(weight or 1))
     city, state = await _resolve_pincode_geo(pincode)
+    declared = 0.0
+    if order_id:      # Shiprocket adds a value-coverage charge on high-value parcels
+        try:
+            _o = await ship_orders.find_one({"id": order_id}, {"_id": 0})
+            declared = float(_declared_value(_o) or 0) if _o else 0.0
+        except Exception:
+            declared = 0.0
     groups = await asyncio.gather(
         _compare_dtdc(pincode, weight), _compare_anjani(pincode, weight, state),
-        _compare_amazon(pincode, weight, cod), _compare_shiprocket(pincode, weight, cod),
+        _compare_amazon(pincode, weight, cod), _compare_shiprocket(pincode, weight, cod, declared),
         _compare_delhivery_b2b(pincode, weight, cod),
         _compare_shipmozo(pincode, weight, cod), _compare_xpressbees(pincode, weight, cod),
         return_exceptions=True)
