@@ -33,6 +33,22 @@ const FILTERS = ["All", "DTDC", "Amazon", "Shiprocket", "Shipmozo", "XpressBees"
 const RECHARGE_URL = { Shiprocket: "https://app.shiprocket.in/", Shipmozo: "https://panel.shipmozo.com/" };
 const LOW_WALLET = 500;
 const inr = (n) => `₹${Number(n || 0).toFixed(2)}`;
+// Couriers we can book by API (Anjani is booked by phone, so it is not offered in the lists).
+const BOOKABLE = ["DTDC", "Amazon", "Shiprocket", "Shipmozo", "XpressBees", "Delhivery", "Delhivery B2B"];
+const carrierKey = (x) => (x.carrier === "Amazon Shipping" ? "Amazon" : x.carrier);
+// Every provider's price for one order, cheapest first, only couriers we can book.
+const fetchAllRates = async (o, mode) => {
+  const pin = o.shipping_address?.pincode;
+  if (!/^\d{6}$/.test(String(pin || "")) || !(parseFloat(o.weight_kg) > 0)) return [];
+  const res = await api.get("/rates/compare", { params: { pincode: pin, weight: parseFloat(o.weight_kg), cod: mode === "cod", order_id: o.id } });
+  return (res.data.options || []).filter(x => x.serviceable && Number(x.total) > 0 && BOOKABLE.includes(carrierKey(x))
+                                              && !(mode === "cod" && carrierKey(x) === "DTDC"))
+    .sort((a, b) => Number(a.total) - Number(b.total));
+};
+// Does a provider's own quote line (c) match a compare line (x)?
+const sameService = (c, x) => !!c && ((x.courier_id != null && c.courier_id != null && String(c.courier_id) === String(x.courier_id))
+  || (!!x.service && (c.service || c.name || "").toLowerCase() === x.service.toLowerCase()));
+const optLabel = (x, i) => `${x.carrier}${x.service ? ` - ${x.service}` : ""} — ${inr(x.total)}${i === 0 ? " (cheapest)" : ""}`;
 
 const fmtWindow = (w) => {
   if (!w?.start && !w?.end) return null;
@@ -146,9 +162,7 @@ export default function BookShipments() {
     if (!/^\d{6}$/.test(String(pin || "")) || !(parseFloat(o.weight_kg) > 0)) { setAllRates(null); return; }
     setAllRates({ orderId: o.id, mode, loading: true, options: [], error: "" });
     try {
-      const res = await api.get("/rates/compare", { params: { pincode: pin, weight: parseFloat(o.weight_kg), cod: mode === "cod", order_id: o.id } });
-      const options = (res.data.options || []).filter(x => x.serviceable && Number(x.total) > 0)
-        .sort((a, b) => Number(a.total) - Number(b.total));
+      const options = await fetchAllRates(o, mode);
       setAllRates(r => (r && r.orderId === o.id ? { ...r, loading: false, options } : r));
     } catch (err) {
       setAllRates(r => (r && r.orderId === o.id ? { ...r, loading: false, error: err.response?.data?.detail || "Could not load other couriers" } : r));
@@ -195,8 +209,7 @@ export default function BookShipments() {
 
   // A cheaper courier from another provider: change the order's courier, then open that provider's booking.
   const switchTo = async (o, x) => {
-    const courier = x.carrier === "Amazon Shipping" ? "Amazon" : x.carrier;
-    if (!window.confirm(`Change ${o.order_number} to ${courier}${x.service ? ` - ${x.service}` : ""} (${inr(x.total)})? Nothing is booked yet.`)) return;
+    const courier = carrierKey(x);
     try {
       await api.post("/shipments/set-courier", { order_id: o.id, courier_name: courier,
         service: x.service || null, courier_id: x.courier_id || null, rate: x.total || null });
@@ -207,8 +220,6 @@ export default function BookShipments() {
       toast.error(err.response?.data?.detail || "Could not change the courier", { duration: 9000 });
     }
   };
-  const BOOKABLE = ["DTDC", "Amazon", "Shiprocket", "Shipmozo", "XpressBees", "Delhivery", "Delhivery B2B"];
-
   const doBook = async () => {
     if (!confirm) return;
     const o = confirm.order;
@@ -291,25 +302,67 @@ export default function BookShipments() {
     return row;
   };
 
+  // Every provider's list for one review row (loads beside the order's own quote).
+  const loadRowAll = async (o, mode) => {
+    let all = null, allError = "";
+    try { all = await fetchAllRates(o, mode); } catch (err) { allError = err.response?.data?.detail || "Could not load other couriers"; }
+    setReview(r => (r && r[o.id] && r[o.id].mode === mode ? { ...r, [o.id]: { ...r[o.id], all, allError } } : r));
+  };
+
   const bulkBook = async () => {
     if (!toBook.length) return;
     const init = {};
-    for (const o of toBook) init[o.id] = { courier: o.courier, mode: o.is_cod || o.cod_expected ? "cod" : "prepaid", loading: true, options: [], insure: false };
+    for (const o of toBook) init[o.id] = { courier: o.courier, mode: o.is_cod || o.cod_expected ? "cod" : "prepaid", loading: true, options: [], insure: false, all: null };
     setReview(init);
     await Promise.all(toBook.map(async (o) => {
+      loadRowAll(o, init[o.id].mode);
       const row = await quoteRow(o, init[o.id].mode);
-      setReview(r => (r ? { ...r, [o.id]: { ...row, declared: r[o.id]?.declared ?? row.declared } } : r));
+      setReview(r => (r ? { ...r, [o.id]: { ...row, declared: r[o.id]?.declared ?? row.declared, all: r[o.id]?.all ?? null, allError: r[o.id]?.allError } } : r));
     }));
   };
 
   const requoteRow = async (o, mode) => {
-    setReview(r => ({ ...r, [o.id]: { ...r[o.id], mode, loading: true, error: "" } }));
+    setReview(r => ({ ...r, [o.id]: { ...r[o.id], mode, loading: true, error: "", all: null, allError: "", sw: null } }));
+    loadRowAll(o, mode);
     const row = await quoteRow(o, mode);
-    setReview(r => (r ? { ...r, [o.id]: { ...row, declared: r[o.id]?.declared, insure: r[o.id]?.insure } } : r));
+    setReview(r => (r ? { ...r, [o.id]: { ...row, declared: r[o.id]?.declared, insure: r[o.id]?.insure, all: r[o.id]?.all ?? null, allError: r[o.id]?.allError } } : r));
+  };
+
+  // A pick from the all-couriers dropdown. Same provider: just that service. Another provider:
+  // quote it now (books nothing); the order's courier is changed only when Book is pressed.
+  const pickRowOption = async (o, x) => {
+    const r = review[o.id];
+    const target = carrierKey(x);
+    if (target === r.courier) {
+      const m = r.courier === "DTDC" ? null : (r.options || []).find(c => sameService(c, x));
+      if (r.courier !== "DTDC" && !m) { toast.error(`${x.service} is not in ${r.courier}'s list right now`); return; }
+      setReview(v => ({ ...v, [o.id]: { ...v[o.id], sw: null, ...(m ? { choice: m } : {}) } }));
+      return;
+    }
+    const sw = { x, courier: target, loading: true, error: "", choice: null, preview: null };
+    setReview(v => ({ ...v, [o.id]: { ...v[o.id], sw } }));
+    const done = { ...sw, loading: false };
+    try {
+      if (target === "DTDC") {
+        done.preview = (await api.post("/dtdc/preview", { order_id: o.id })).data;
+      } else {
+        const res = await api.post(`/${COURIERS[target].api}/quote`, { order_id: o.id, payment_mode: r.mode });
+        if (!res.data.ok) done.error = res.data.message || "No rates";
+        else {
+          const opts = target === "Amazon" ? res.data.rates : res.data.couriers;
+          done.choice = (opts || []).find(c => sameService(c, x)) || null;
+          if (!done.choice) done.error = `${x.service || target} is not offered right now`;
+        }
+      }
+    } catch (err) {
+      done.error = err.response?.data?.detail || "Could not quote";
+    }
+    setReview(v => (v && v[o.id]?.sw?.x === x ? { ...v, [o.id]: { ...v[o.id], sw: done } } : v));
   };
 
   const rowFare = (row) => {
     if (!row || row.loading || row.error) return null;
+    if (row.sw) return row.sw.loading || row.sw.error ? null : Number(row.sw.x.total);
     if (row.courier === "DTDC") return row.preview ? Number(row.preview.est_charge) : null;
     if (row.courier === "Amazon") return row.choice ? Number(row.choice.amount) * 1.18 : null;   // Amazon quotes before GST
     return row.choice ? Number(row.choice.rate) : null;
@@ -318,23 +371,40 @@ export default function BookShipments() {
   const reviewRows = review ? toBook.filter(o => review[o.id]) : [];
   const reviewReady = reviewRows.length > 0 && reviewRows.every(o => {
     const r = review[o.id];
-    return !r.loading && !r.error && (r.courier === "DTDC" ? !!r.preview : !!r.choice)
-      && (r.declared === undefined || parseFloat(r.declared) > 0);
+    const okPick = r.sw ? (!r.sw.loading && !r.sw.error && (r.sw.courier === "DTDC" ? !!r.sw.preview : !!r.sw.choice))
+                        : (!r.loading && !r.error && (r.courier === "DTDC" ? !!r.preview : !!r.choice));
+    return okPick && (r.declared === undefined || parseFloat(r.declared) > 0);
   });
   const reviewTotal = reviewRows.reduce((t, o) => t + (rowFare(review[o.id]) || 0), 0);
 
   const confirmBulk = async () => {
     if (!reviewReady) return;
     const declaredValues = {}, choices = {};
+    setBulkBusy("book");
+    const rows = [], switchFailed = [];
     for (const o of reviewRows) {
       const r = review[o.id];
+      const courier = r.sw ? r.sw.courier : r.courier;
+      const ch = r.sw ? r.sw.choice : r.choice;
+      if (r.sw) {
+        // the courier picked in the list becomes the order's courier, then it is booked
+        try {
+          await api.post("/shipments/set-courier", { order_id: o.id, courier_name: courier,
+            service: r.sw.x.service || null, courier_id: r.sw.x.courier_id || null, rate: r.sw.x.total || null });
+        } catch (err) {
+          switchFailed.push({ order_number: o.order_number, courier, error: err.response?.data?.detail || "Could not change the courier" });
+          continue;
+        }
+      }
       if (r.declared !== undefined) declaredValues[o.id] = parseFloat(r.declared);
       choices[o.id] = { payment_mode: r.mode, insure: !!r.insure,
-                        service_id: r.courier === "Amazon" ? (r.choice.service_id || r.choice.rate_id) : undefined,
-                        courier_id: ["Shiprocket", "Shipmozo", "XpressBees"].includes(r.courier) ? r.choice.courier_id : undefined };
+                        service_id: courier === "Amazon" ? (ch.service_id || ch.rate_id) : undefined,
+                        courier_id: ["Shiprocket", "Shipmozo", "XpressBees"].includes(courier) ? ch.courier_id : undefined };
+      rows.push({ ...o, courier });
     }
-    setBulkBusy("book");
-    const res = await runBulk(reviewRows, "book", declaredValues, choices);
+    const res = await runBulk(rows, "book", declaredValues, choices);
+    res.failed.push(...switchFailed);
+    res.failed_count = res.failed.length;
     setReview(null);
     setBulkResult(res);
     if (res.booked_count) toast.success(`Booked ${res.booked_count} shipment(s)`);
@@ -424,6 +494,75 @@ export default function BookShipments() {
     } catch (err) {
       toast.error(err.response?.data?.detail || "Could not set the courier", { duration: 9000 });
     }
+  };
+
+  // The provider's own list shows only when the every-provider list cannot stand in for it
+  // (failed, or has no line of the order's courier, e.g. Delhivery B2C).
+  const showOwnList = !(confirm && allRates && allRates.orderId === confirm.order.id
+    && (allRates.loading || allRates.options.some(x => carrierKey(x) === confirm.courier)));
+  const renderAllRates = () => {
+    if (!confirm || !allRates || allRates.orderId !== confirm.order.id) return null;
+            const cur = confirm.courier;
+            const curFare = cur === "DTDC" ? Number(confirm.preview?.est_charge || 0)
+              : cur === "Amazon" ? (choice ? Number(choice.amount) * 1.18 : 0) : (choice ? Number(choice.rate) : 0);
+            const best = allRates.options[0];
+            const saving = best && curFare ? curFare - Number(best.total) : 0;
+            const isCur = (x) => carrierKey(x) === cur;
+            return (
+              <div className="rounded-md border p-3 space-y-2" data-testid="ship-all-rates">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">All couriers, every provider - cheapest first</div>
+                  {allRates.loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-muted-foreground" />}
+                </div>
+                {allRates.error && <p className="text-xs text-red-600">{allRates.error}</p>}
+                {!allRates.loading && saving > 1 && (
+                  <p className="text-xs rounded bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 px-2 py-1 text-emerald-800 dark:text-emerald-300" data-testid="ship-cheaper-hint">
+                    {inr(saving)} cheaper: {best.carrier}{best.service ? ` - ${best.service}` : ""} at {inr(best.total)}
+                  </p>
+                )}
+                <div className="space-y-1 max-h-[55vh] overflow-y-auto">
+                  {allRates.options.map((x, i) => {
+                    const mine = isCur(x);
+                    const key = carrierKey(x);
+                    const canSwitch = BOOKABLE.includes(key) && !mine;
+                    const selected = mine && choice && (
+                      (x.courier_id != null && String(choice.courier_id) === String(x.courier_id))
+                      || ((choice.service || choice.name || "").toLowerCase() === (x.service || "").toLowerCase()));
+                    return (
+                      <div key={`${x.carrier}-${x.service}-${i}`} data-testid={`ship-all-opt-${i}`} role="button"
+                           onClick={() => {
+                             if (booking || selected) return;
+                             if (mine) {
+                               if (cur === "DTDC") return;
+                               const m = (confirm.options || []).find(c => sameService(c, x));
+                               if (m) setChoice(m); else toast.error("Not in this provider's list right now");
+                             } else if (canSwitch) switchTo(confirm.order, x);
+                           }}
+                           className={`flex items-center justify-between gap-2 rounded border px-2 py-1.5 text-sm cursor-pointer hover:bg-accent/50 ${selected ? "border-primary bg-accent" : "border-border"}`}>
+                        <div className="min-w-0">
+                          <div className="truncate">
+                            <Badge className={`mr-1.5 text-[10px] px-1 py-0 font-normal ${COURIERS[key]?.badge || ""}`}>{x.carrier}</Badge>
+                            {x.service || "—"}
+                            {i === 0 && <Badge className="ml-1.5 bg-emerald-600 text-white text-[10px] px-1 py-0">CHEAPEST</Badge>}
+                          </div>
+                          <div className="text-[11px] text-muted-foreground truncate">{[x.eta, x.pickup, x.note].filter(Boolean).join(" · ")}</div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono font-semibold">{inr(x.total)}</span>
+                          {mine && cur !== "DTDC" ? (
+                            <Button size="sm" variant="outline" className="h-7 px-2 text-xs pointer-events-none" disabled={booking || selected}>{selected ? "Selected" : "Use"}</Button>
+                          ) : canSwitch ? (
+                            <Button size="sm" variant="outline" className="h-7 px-2 text-xs pointer-events-none" disabled={booking} data-testid={`ship-switch-${i}`}>Use</Button>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {!allRates.loading && !allRates.error && !allRates.options.length && <p className="text-xs text-muted-foreground">No other prices found.</p>}
+                </div>
+                <p className="text-[11px] text-muted-foreground">Prices include GST. Picking another provider's courier changes the order's courier - nothing is booked until you press Book.</p>
+              </div>
+            );
   };
 
   const allVisibleSelected = visible.length > 0 && visible.every(o => selected.has(o.id));
@@ -706,7 +845,7 @@ export default function BookShipments() {
         <DialogContent className="max-w-5xl max-h-[92vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Review before booking — {reviewRows.length} order{reviewRows.length === 1 ? "" : "s"}</DialogTitle>
-            <DialogDescription>Check the fare, weight and payment mode of every order. Pick the carrier for Shiprocket orders. Nothing is booked until you press the button below.</DialogDescription>
+            <DialogDescription>Check the fare, weight and payment mode of every order. Every order lists all couriers from every provider, cheapest first - pick any. Nothing is booked until you press the button below.</DialogDescription>
           </DialogHeader>
           <div className="overflow-x-auto">
             <Table className="min-w-[900px]">
@@ -736,8 +875,9 @@ export default function BookShipments() {
                         )}
                       </TableCell>
                       <TableCell className="align-top">
-                        <Badge className={`${COURIERS[o.courier].badge} text-xs`}>{o.courier}</Badge>
-                        {r.courier === "DTDC" && r.preview && <div className="text-[10px] text-muted-foreground mt-0.5">{r.preview.account} · {r.preview.service_type}{r.preview.risk_surcharge ? " · risk" : ""}</div>}
+                        <Badge className={`${COURIERS[r.sw ? r.sw.courier : o.courier].badge} text-xs`}>{r.sw ? r.sw.courier : o.courier}</Badge>
+                        {r.sw && <div className="text-[10px] text-muted-foreground line-through">{o.courier}</div>}
+                        {!r.sw && r.courier === "DTDC" && r.preview && <div className="text-[10px] text-muted-foreground mt-0.5">{r.preview.account} · {r.preview.service_type}{r.preview.risk_surcharge ? " · risk" : ""}</div>}
                       </TableCell>
                       <TableCell className="align-top font-mono text-sm whitespace-nowrap">
                         {o.weight_kg} kg / {o.num_boxes}
@@ -764,7 +904,35 @@ export default function BookShipments() {
                         )}
                       </TableCell>
                       <TableCell className="align-top">
-                        {r.loading ? <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />
+                        {r.all && r.all.length > 0 && !r.loading ? (() => {
+                          const ownIdx = r.courier === "DTDC"
+                            ? r.all.findIndex(x => carrierKey(x) === "DTDC")
+                            : r.all.findIndex(x => carrierKey(x) === r.courier && sameService(r.choice, x));
+                          const cur = r.sw ? r.all.indexOf(r.sw.x) : ownIdx;
+                          return (
+                            <>
+                              <select value={cur >= 0 ? String(cur) : "own"}
+                                className="h-8 max-w-[300px] rounded-md border border-border bg-background px-2 text-xs"
+                                data-testid={`ship-review-pick-${o.id}`}
+                                onChange={e => e.target.value === "own"
+                                  ? setReview(v => ({ ...v, [o.id]: { ...v[o.id], sw: null } }))
+                                  : pickRowOption(o, r.all[+e.target.value])}>
+                                {ownIdx < 0 && <option value="own">{r.error ? `${r.courier}: ${r.error}` : r.courier === "DTDC" ? `DTDC ${r.preview?.series || ""}` : `${r.courier} - ${r.choice?.name || r.choice?.service || "pick"}`}</option>}
+                                {r.all.map((x, i) => <option key={i} value={String(i)}>{optLabel(x, i)}{i === ownIdx ? " (on order)" : ""}</option>)}
+                              </select>
+                              {r.sw && (r.sw.loading ? <div className="text-[10px] text-muted-foreground mt-0.5 flex items-center gap-1"><Loader2 className="w-3 h-3 animate-spin" /> checking {r.sw.courier}…</div>
+                                : r.sw.error ? <div className="text-[10px] text-destructive mt-0.5">{r.sw.error}</div>
+                                : <div className="text-[10px] text-violet-700 dark:text-violet-300 mt-0.5" data-testid={`ship-review-switch-${o.id}`}>courier changes to {r.sw.courier} when you book</div>)}
+                              {!r.sw && r.preferredMissing && <div className="text-[10px] text-amber-600">{r.preferred} (chosen on order) is not offered now</div>}
+                              {(r.sw ? r.sw.courier : r.courier) === "Shiprocket" && (
+                                <label className="text-[10px] text-muted-foreground mt-0.5 inline-flex items-center gap-1 cursor-pointer">
+                                  <Checkbox checked={!!r.insure} onCheckedChange={v => setReview(x => ({ ...x, [o.id]: { ...x[o.id], insure: !!v } }))} className="h-3 w-3" /> insure
+                                </label>
+                              )}
+                            </>
+                          );
+                        })()
+                         : r.loading || (r.all === null && !r.allError) ? <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />
                          : r.error ? <span className="text-xs text-destructive">{r.error}</span>
                          : r.courier === "DTDC" ? <span className="text-xs">{r.preview?.series} · {r.preview?.city}</span>
                          : (
@@ -831,6 +999,8 @@ export default function BookShipments() {
             </DialogDescription>
           </DialogHeader>
 
+          {confirm?.courier === "DTDC" && renderAllRates()}
+
           {confirm?.courier === "DTDC" && confirm.preview && (
             <div className="space-y-2 text-sm">
               {[
@@ -876,7 +1046,9 @@ export default function BookShipments() {
                 )}
               </div>
 
-              <div className="space-y-2">
+              {renderAllRates()}
+
+              {showOwnList && <div className="space-y-2">
                 {(confirm.options || []).map((r, i) => {
                   const isAmz = confirm.courier === "Amazon";
                   const key = isAmz ? (r.rate_id || r.service_id) : r.courier_id;
@@ -923,7 +1095,7 @@ export default function BookShipments() {
                     </button>
                   );
                 })}
-              </div>
+              </div>}
 
               {confirm.courier === "Shiprocket" && (
                 <label className="flex items-start gap-2 rounded-md border p-3 cursor-pointer">
@@ -956,67 +1128,6 @@ export default function BookShipments() {
             </>
           )}
 
-          {confirm && allRates && allRates.orderId === confirm.order.id && (() => {
-            const cur = confirm.courier;
-            const curFare = cur === "DTDC" ? Number(confirm.preview?.est_charge || 0)
-              : cur === "Amazon" ? (choice ? Number(choice.amount) * 1.18 : 0) : (choice ? Number(choice.rate) : 0);
-            const best = allRates.options[0];
-            const saving = best && curFare ? curFare - Number(best.total) : 0;
-            const isCur = (x) => (x.carrier === "Amazon Shipping" ? "Amazon" : x.carrier) === cur;
-            return (
-              <div className="rounded-md border p-3 space-y-2" data-testid="ship-all-rates">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">All couriers, every provider</div>
-                  {allRates.loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-muted-foreground" />}
-                </div>
-                {allRates.error && <p className="text-xs text-red-600">{allRates.error}</p>}
-                {!allRates.loading && saving > 1 && (
-                  <p className="text-xs rounded bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 px-2 py-1 text-emerald-800 dark:text-emerald-300" data-testid="ship-cheaper-hint">
-                    {inr(saving)} cheaper: {best.carrier}{best.service ? ` - ${best.service}` : ""} at {inr(best.total)}
-                  </p>
-                )}
-                <div className="space-y-1 max-h-64 overflow-y-auto">
-                  {allRates.options.map((x, i) => {
-                    const mine = isCur(x);
-                    const key = x.carrier === "Amazon Shipping" ? "Amazon" : x.carrier;
-                    const canSwitch = BOOKABLE.includes(key) && !mine;
-                    const selected = mine && choice && (
-                      (x.courier_id != null && String(choice.courier_id) === String(x.courier_id))
-                      || ((choice.service || choice.name || "").toLowerCase() === (x.service || "").toLowerCase()));
-                    return (
-                      <div key={`${x.carrier}-${x.service}-${i}`} data-testid={`ship-all-opt-${i}`}
-                           className={`flex items-center justify-between gap-2 rounded border px-2 py-1.5 text-sm ${selected ? "border-primary bg-accent" : "border-border"}`}>
-                        <div className="min-w-0">
-                          <div className="truncate">
-                            <Badge className={`mr-1.5 text-[10px] px-1 py-0 font-normal ${COURIERS[key]?.badge || ""}`}>{x.carrier}</Badge>
-                            {x.service || "—"}
-                            {i === 0 && <Badge className="ml-1.5 bg-emerald-600 text-white text-[10px] px-1 py-0">CHEAPEST</Badge>}
-                          </div>
-                          <div className="text-[11px] text-muted-foreground truncate">{[x.eta, x.pickup, x.note].filter(Boolean).join(" · ")}</div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="font-mono font-semibold">{inr(x.total)}</span>
-                          {mine && cur !== "DTDC" ? (
-                            <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={booking || selected}
-                                    onClick={() => {
-                                      const m = (confirm.options || []).find(c => (x.courier_id != null && String(c.courier_id) === String(x.courier_id))
-                                        || (c.service || c.name || "").toLowerCase() === (x.service || "").toLowerCase());
-                                      if (m) setChoice(m); else toast.error("Not in this provider's list right now");
-                                    }}>{selected ? "Selected" : "Use"}</Button>
-                          ) : canSwitch ? (
-                            <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={booking}
-                                    onClick={() => switchTo(confirm.order, x)} data-testid={`ship-switch-${i}`}>Switch</Button>
-                          ) : null}
-                        </div>
-                      </div>
-                    );
-                  })}
-                  {!allRates.loading && !allRates.error && !allRates.options.length && <p className="text-xs text-muted-foreground">No other prices found.</p>}
-                </div>
-                <p className="text-[11px] text-muted-foreground">Prices include GST. Switch changes the order's courier and opens its booking - nothing is booked until you press Book.</p>
-              </div>
-            );
-          })()}
 
           <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-950/20 p-3">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
