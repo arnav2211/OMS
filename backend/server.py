@@ -11214,15 +11214,41 @@ async def _sm_warehouse_id() -> str:
     return str(rows[0]["id"])
 
 
+def _num_boxes(order: dict) -> int:
+    """Boxes packing entered (packaging.num_boxes), at least 1."""
+    try:
+        return max(1, int(float(str((order.get("packaging") or {}).get("num_boxes") or order.get("num_boxes") or 1).strip() or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _sm_box_rows(weight_kg: float, boxes: int, box: Optional[dict] = None, with_weight: bool = False) -> list:
+    """Shipmozo 'dimensions': one row per box; each box sized from its share of the actual weight."""
+    if boxes <= 1:
+        b = box or _amazon_box({"packaging": {"weight_kg": weight_kg}})
+        rows = [{"no_of_box": "1", "length": str(b["length"]), "width": str(b["width"]), "height": str(b["height"])}]
+        if with_weight:
+            rows[0]["weight"] = str(max(1, int(round(weight_kg * 1000))))
+        return rows
+    per = weight_kg / boxes
+    b = _amazon_box({"packaging": {"weight_kg": per}})
+    row = {"no_of_box": "1", "length": str(b["length"]), "width": str(b["width"]), "height": str(b["height"])}
+    if with_weight:
+        row["weight"] = str(max(1, int(round(per * 1000))))
+    return [dict(row) for _ in range(boxes)]
+
+
 async def _sm_rates(pincode: str, weight_kg: float, cod_amount: float, value: float, box: Optional[dict] = None,
-                    order_ref: str = "") -> list:
+                    order_ref: str = "", boxes: int = 1) -> list:
+    """Two or more boxes are quoted as MPS (multi-package): Shipmozo then lists only couriers that
+    carry several boxes under one AWB, so a 2-box order can never go out on a one-box label (CS-2497)."""
     box = box or _amazon_box({"packaging": {"weight_kg": weight_kg}})   # never a made-up big box
     body = {"order_id": order_ref, "pickup_pincode": _origin(SHIPMOZO["pickup_pincode"]), "delivery_pincode": str(pincode),
             "payment_type": "COD" if cod_amount > 0 else "PREPAID", "shipment_type": "FORWARD",
-            "order_amount": str(round(max(1.0, value), 2)), "type_of_package": "SPS", "rov_type": "ROV_OWNER",
+            "order_amount": str(round(max(1.0, value), 2)), "type_of_package": "MPS" if boxes > 1 else "SPS", "rov_type": "ROV_OWNER",
             "cod_amount": str(round(cod_amount, 2)) if cod_amount > 0 else "",
             "weight": str(max(1, int(round(weight_kg * 1000)))),
-            "dimensions": [{"no_of_box": "1", "length": str(box["length"]), "width": str(box["width"]), "height": str(box["height"])}]}
+            "dimensions": _sm_box_rows(weight_kg, boxes, box)}
     ok, data, msg = await _sm_call("POST", "/rate-calculator", json=body)
     if not ok:
         raise HTTPException(status_code=400, detail=f"Shipmozo rates: {msg or 'not available'}")
@@ -11378,9 +11404,12 @@ async def shipmozo_quote(req: ShipmozoBookRequest, user=Depends(get_current_user
     cod = _sr_cod(order, req.payment_mode)
     if (req.payment_mode or "").lower() == "cod" and cod <= 0:
         raise HTTPException(status_code=400, detail="Nothing left to collect - this order is fully paid.")
-    couriers = await _sm_rates(str(sa.get("pincode") or ""), weight, cod, cod if cod > 0 else _declared_value(order), _amazon_box(order))
+    boxes = _num_boxes(order)
+    couriers = await _sm_rates(str(sa.get("pincode") or ""), weight, cod, cod if cod > 0 else _declared_value(order), _amazon_box(order),
+                               boxes=boxes)
     if not couriers:
-        return {"ok": False, "message": "No Shipmozo courier serves this address" + (" for COD" if cod > 0 else "")}
+        return {"ok": False, "message": "No Shipmozo courier serves this address" + (" for COD" if cod > 0 else "")
+                + (f" for {boxes} boxes" if boxes > 1 else "")}
     pref = (order.get("shipmozo_courier") or {}) if courier_name_is_sm(order) else {}
     return {"ok": True, "couriers": couriers, "is_cod": cod > 0, "cod_amount": cod, "weight_kg": weight, "weight_source": weight_source,
             "preferred_courier_id": pref.get("courier_id"), "preferred_name": pref.get("name"),
@@ -11417,6 +11446,7 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
     declared = _declared_value(order)
     value = cod if cod > 0 else declared
     box = _amazon_box(order)
+    boxes = _num_boxes(order)
     warehouse_id = await _sm_warehouse_id()
 
     # Shipmozo keys orders by our order_id, so a cancelled or failed attempt gets a fresh reference.
@@ -11445,6 +11475,13 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
         "length": str(box["length"]), "width": str(box["width"]), "height": str(box["height"]),
         "warehouse_id": warehouse_id, "gst_ewaybill_number": "", "gstin_number": "",
     }
+    if boxes > 1:
+        # multi-package: one row per box with its own weight (format tested 24 Dec 2026 - Shipmozo
+        # files it as "Multiple Package b2c", no_of_box = boxes)
+        push["type_of_package"] = "MPS"
+        push["dimensions"] = _sm_box_rows(weight, boxes, with_weight=True)
+        b1 = push["dimensions"][0]
+        push["length"], push["width"], push["height"] = b1["length"], b1["width"], b1["height"]
     # A booking that failed after the push left that order sitting in Shipmozo; finish that one
     # instead of pushing a second copy (CS-1994, 29 Oct 2026: two orders in the panel).
     prev = order.get("shipmozo_pushed") or {}
@@ -11483,7 +11520,7 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
     if adopted:
         couriers = []
         try:
-            couriers = await _sm_rates(str(sa.get("pincode") or ""), weight, cod, value, box, order_ref=sm_oid)
+            couriers = await _sm_rates(str(sa.get("pincode") or ""), weight, cod, value, box, order_ref=sm_oid, boxes=boxes)
         except HTTPException:
             pass
         name = str(adopted["courier"]).lower()
@@ -11491,9 +11528,9 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
         courier_label, awb, lr, pickup_note = adopted["courier"], adopted["awb"], adopted["lr"], "Taken over from the Shipmozo panel"
     else:
         try:
-            couriers = await _sm_rates(str(sa.get("pincode") or ""), weight, cod, value, box, order_ref=sm_oid)
+            couriers = await _sm_rates(str(sa.get("pincode") or ""), weight, cod, value, box, order_ref=sm_oid, boxes=boxes)
         except HTTPException:
-            couriers = await _sm_rates(str(sa.get("pincode") or ""), weight, cod, value, box)
+            couriers = await _sm_rates(str(sa.get("pincode") or ""), weight, cod, value, box, boxes=boxes)
         if not couriers:
             raise HTTPException(status_code=400, detail="No Shipmozo courier serves this address")
         want = req.courier_id or ((order.get("shipmozo_courier") or {}).get("courier_id") if courier_name_is_sm(order) else None)
@@ -11570,7 +11607,7 @@ async def shipmozo_book(req: ShipmozoBookRequest, user=Depends(get_current_user)
         "courier_id": chosen["courier_id"], "courier_name": courier_label, "rate": chosen["rate"],
         "etd": chosen.get("etd") or "", "auto_pickup": chosen.get("auto_pickup"), "pickup_note": pickup_note,
         "is_cod": cod > 0, "cod_amount": cod, "declared_value": round(value, 2),
-        "weight_kg": weight, "weight_source": weight_source, "label_url": label_url,
+        "weight_kg": weight, "weight_source": weight_source, "label_url": label_url, "num_boxes": boxes,
         "booked_by": user["name"], "booked_at": datetime.now(timezone.utc).isoformat(),
     }
     await ship_orders.update_one({"id": req.order_id}, {"$set": {
