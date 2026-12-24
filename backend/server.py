@@ -11177,7 +11177,7 @@ async def _sm_rates(pincode: str, weight_kg: float, cod_amount: float, value: fl
     # Shipmozo quotes XpressBees for pincodes XpressBees does not serve, then refuses on assign
     # (CS-2062 144001, CS-2070 501301). Ask XpressBees directly and drop those rows.
     if any(re.match(r"\s*xpress\s*bees", x.get("name") or "", re.I) for x in data or []):
-        if await _xb_serves(str(pincode)) is False:
+        if await _xb_serves(str(pincode), cap=5) is False:     # slow XpressBees: don't hold Shipmozo's quote
             data = [x for x in data if not re.match(r"\s*xpress\s*bees", x.get("name") or "", re.I)]
     out = []
     for x in data or []:
@@ -11941,21 +11941,49 @@ async def _xb_rates(pincode: str, weight_kg: float, cod_amount: float, value: fl
 
 
 _XB_SERVES_CACHE: dict = {}
+_XB_RATE_CACHE: dict = {}       # compare quotes, 2 h
 
 
-async def _xb_serves(pincode: str):
-    """True/False from XpressBees itself (cached 6 h); None when it cannot be asked."""
+_SLOW_TASKS: dict = {}
+_SLOW = object()
+
+
+async def _wait_capped(key, make_coro, cap: float):
+    """Run make_coro() once per key and wait at most `cap` seconds. If it is slower, return _SLOW
+    and let it finish in the background (it fills its cache for the next try). XpressBees' API took
+    18-40 s per quote on 24 Dec 2026 and held up the whole courier compare."""
+    t = _SLOW_TASKS.get(key)
+    if t is None or t.done():
+        t = asyncio.create_task(make_coro())
+        t.add_done_callback(lambda f: (_SLOW_TASKS.pop(key, None) if _SLOW_TASKS.get(key) is f else None,
+                                       f.cancelled() or f.exception()))
+        _SLOW_TASKS[key] = t
+    try:
+        return await asyncio.wait_for(asyncio.shield(t), cap)
+    except asyncio.TimeoutError:
+        return _SLOW
+
+
+async def _xb_serves(pincode: str, cap: Optional[float] = None):
+    """True/False from XpressBees itself (cached 6 h); None when it cannot be asked
+    (or, with cap, when it does not answer within cap seconds)."""
     if not _xb_configured():
         return None
     hit = _XB_SERVES_CACHE.get(pincode)
     if hit and time.time() - hit[1] < 6 * 3600:
         return hit[0]
-    try:
-        rows = await _xb_rates(pincode, 0.5, 0, 500)
-    except Exception:
-        return None
-    _XB_SERVES_CACHE[pincode] = (bool(rows), time.time())
-    return bool(rows)
+
+    async def ask():
+        try:
+            rows = await _xb_rates(pincode, 0.5, 0, 500)
+        except Exception:
+            return None
+        _XB_SERVES_CACHE[pincode] = (bool(rows), time.time())
+        return bool(rows)
+    if cap is None:
+        return await ask()
+    r = await _wait_capped(("xbserves", pincode), ask, cap)
+    return None if r is _SLOW else r
 
 
 @api_router.get("/xpressbees/check/{pincode}")
@@ -12410,7 +12438,21 @@ async def _compare_xpressbees(pincode: str, weight: float, cod: bool) -> list:
     if not _xb_configured():
         return [{"carrier": "XpressBees", "service": "", "serviceable": None, "note": "Not configured on the server"}]
     try:
-        rows = await _xb_rates(pincode, weight, 1000.0 if cod else 0.0, 1000.0)
+        key = ("xbrates", pincode, round(weight, 2), bool(cod))
+        hit = _XB_RATE_CACHE.get(key)
+        if hit and time.time() - hit[1] < 2 * 3600:
+            rows = hit[0]
+        else:
+            async def fetch():
+                r = await _xb_rates(pincode, weight, 1000.0 if cod else 0.0, 1000.0)
+                _XB_RATE_CACHE[key] = (r, time.time())
+                if not cod:
+                    _XB_SERVES_CACHE[pincode] = (bool(r), time.time())
+                return r
+            rows = await _wait_capped(key, fetch, 8)
+            if rows is _SLOW:
+                return [{"carrier": "XpressBees", "service": "", "serviceable": None,
+                         "note": "XpressBees is slow to answer - compare again in a minute to see its rates"}]
         if not rows:
             return [{"carrier": "XpressBees", "service": "", "serviceable": False, "note": "XpressBees does not serve this pincode"}]
         return [{"carrier": "XpressBees", "service": x["name"], "serviceable": True, "total": x["rate"],
