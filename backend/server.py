@@ -18092,6 +18092,20 @@ async def stock_scan(code: str, user=Depends(get_current_user)):
 
 
 _stock_cache = {"cans": None, "at": 0.0, "learned": None, "learned_at": 0.0}
+# Learning is heavy pure-Python regex work. In a thread it holds the GIL and froze the whole
+# backend (24 Dec 2026: rate compare / photo uploads timing out while several relearns ran at
+# once). So: run it in its own process, and never more than one at a time.
+_STOCK_LEARN_POOL = None
+_STOCK_LEARN_TASK = None
+
+
+def _stock_learn_pool():
+    global _STOCK_LEARN_POOL
+    if _STOCK_LEARN_POOL is None:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+        _STOCK_LEARN_POOL = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+    return _STOCK_LEARN_POOL
 
 
 async def _stock_cans_cached():
@@ -18113,12 +18127,15 @@ def _stock_catalog(cans):
 async def _stock_learned(catalog):
     """Which stock items each product has used, learned from every past formulation.
     Rebuilt every 6 h (read-only over db.orders)."""
+    global _STOCK_LEARN_TASK
+    running = _STOCK_LEARN_TASK is not None and not _STOCK_LEARN_TASK.done()
     if _stock_cache["learned"] is not None:
-        if time.time() - _stock_cache["learned_at"] > 6 * 3600 and not _stock_cache.get("relearning"):
-            _stock_cache["relearning"] = True       # refresh in the background; serve the old map meanwhile
-            asyncio.create_task(_stock_relearn(catalog))
+        if time.time() - _stock_cache["learned_at"] > 6 * 3600 and not running:
+            _STOCK_LEARN_TASK = asyncio.create_task(_stock_relearn(catalog))   # serve the old map meanwhile
         return _stock_cache["learned"]
-    return await _stock_relearn(catalog)
+    if not running:
+        _STOCK_LEARN_TASK = asyncio.create_task(_stock_relearn(catalog))
+    return await asyncio.shield(_STOCK_LEARN_TASK)       # everyone waits on the same single run
 
 
 async def _stock_relearn(catalog):
@@ -18130,7 +18147,14 @@ async def _stock_relearn(catalog):
                 lines.append((it.get("product_name") or "", it["formulation"]))
     try:
         taught = await _taught_words()
-        learned = await asyncio.to_thread(stock_match.learn, lines, catalog, taught)
+        try:
+            learned = await asyncio.get_running_loop().run_in_executor(
+                _stock_learn_pool(), stock_match.learn, lines, catalog, taught)
+        except Exception as e:      # broken pool etc.: fall back to a thread rather than fail
+            logging.warning("stock learn in process failed (%s); using a thread", e)
+            global _STOCK_LEARN_POOL
+            _STOCK_LEARN_POOL = None
+            learned = await asyncio.to_thread(stock_match.learn, lines, catalog, taught)
         _stock_cache.update(learned=learned, learned_at=time.time())
     finally:
         _stock_cache["relearning"] = False
@@ -18455,7 +18479,7 @@ async def stock_teach_word(req: TeachWord, admin=Depends(require_admin)):
            "none": bool(req.none), "by": admin.get("name", ""), "at": datetime.now(timezone.utc).isoformat()}
     await db.formulation_words.update_one({"word": word}, {"$set": doc}, upsert=True)
     await _taught_words(force=True)
-    _stock_cache["learned"] = None          # relearn with the new word next time
+    _stock_cache["learned_at"] = 0.0        # relearn with the new word in the background (old map served meanwhile)
     return doc
 
 
