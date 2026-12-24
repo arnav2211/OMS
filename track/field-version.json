@@ -1,7 +1,7 @@
 {
-  "versionCode": 7,
-  "versionName": "1.6",
+  "versionCode": 8,
+  "versionName": "1.7",
   "url": "https://track.mangalamagro.in/field.apk",
-  "sha256": "339520e8a88ad19a606b9aa24de08cf707baee38a72439ee665d51c27dc1359c",
-  "notes": "Camera button opens the camera directly"
+  "sha256": "57279bd40deb5b79299d856e8c57e1b46c1a47a5835798c9cda04f393ac87776",
+  "notes": "Packing camera works inside the app"
 }

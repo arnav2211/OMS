@@ -27,6 +27,7 @@ import android.widget.TextView;
 import android.webkit.CookieManager;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -50,7 +51,9 @@ public class MainActivity extends Activity {
     static final String HOME = "https://oms.mangalamagro.in/";
     static final String HOST = "oms.mangalamagro.in";
 
-    private static final int REQ_FINE = 1, REQ_BG = 2, REQ_NOTIF = 3, REQ_FILE = 10;
+    private static final int REQ_FINE = 1, REQ_BG = 2, REQ_NOTIF = 3, REQ_FILE = 10, REQ_CAM = 11;
+    private PermissionRequest pendingCam;      // page camera (packing QuickCamera) waiting for Android permission
+    private Runnable afterCam;                 // file chooser waiting for Android permission
 
     private WebView web;
     private volatile String currentHost = HOST;
@@ -459,6 +462,15 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
         super.onRequestPermissionsResult(code, perms, res);
+        if (code == REQ_CAM) {
+            if (pendingCam != null) {
+                if (hasCam()) pendingCam.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                else { pendingCam.deny(); Toast.makeText(this, "Camera permission is needed to take photos", Toast.LENGTH_LONG).show(); }
+                pendingCam = null;
+            }
+            if (afterCam != null) { Runnable r = afterCam; afterCam = null; r.run(); }
+            return;
+        }
         setupStepReturned();
     }
 
@@ -503,7 +515,37 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean hasCam() {
+        return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private String[] camPerms() {
+        List<String> p = new ArrayList<>();
+        if (!hasCam()) p.add(Manifest.permission.CAMERA);
+        if (Build.VERSION.SDK_INT < 29 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)
+            p.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        return p.toArray(new String[0]);
+    }
+
     private class Chrome extends WebChromeClient {
+        /** getUserMedia: the packing in-page camera (QuickCamera). Without this the WebView refuses the
+         *  camera and the page falls back to the file picker (packing team, 24 Dec 2026). */
+        @Override
+        public void onPermissionRequest(PermissionRequest req) {
+            boolean video = false;
+            for (String r : req.getResources()) if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) video = true;
+            if (!video || !HOST.equals(req.getOrigin().getHost())) { req.deny(); return; }
+            if (hasCam()) { req.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE}); return; }
+            if (pendingCam != null) pendingCam.deny();
+            pendingCam = req;
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAM);
+        }
+
+        @Override
+        public void onPermissionRequestCanceled(PermissionRequest req) {
+            if (pendingCam == req) pendingCam = null;
+        }
+
         @Override
         public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback cb) {
             cb.invoke(origin, HOST.equals(Uri.parse(origin).getHost()) && LocationService.hasFine(MainActivity.this), false);
@@ -530,13 +572,27 @@ public class MainActivity extends Activity {
         public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams params) {
             if (fileCallback != null) fileCallback.onReceiveValue(null);
             fileCallback = cb;
+            boolean wantsImg = false;
+            for (String t : params.getAcceptTypes()) if (t == null || t.isEmpty() || t.startsWith("image")) wantsImg = true;
+            String[] need = wantsImg ? camPerms() : new String[0];
+            if (need.length > 0) {
+                afterCam = () -> { if (!openChooser(params) && fileCallback != null) { fileCallback.onReceiveValue(null); fileCallback = null; } };
+                requestPermissions(need, REQ_CAM);
+                return true;
+            }
+            return openChooser(params);
+        }
+    }
+
+    private boolean openChooser(WebChromeClient.FileChooserParams params) {
+        {
             Intent pick = params.createIntent();
-            if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            if (params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             List<Intent> extra = new ArrayList<>();
             cameraUri = null;
             boolean images = false;
             for (String t : params.getAcceptTypes()) if (t == null || t.isEmpty() || t.startsWith("image")) images = true;
-            if (images) {
+            if (images && hasCam()) {
                 try {
                     ContentValues cv = new ContentValues();
                     cv.put(MediaStore.Images.Media.DISPLAY_NAME, "photo_" + System.currentTimeMillis() + ".jpg");
