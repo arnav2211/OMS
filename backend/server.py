@@ -10921,10 +10921,46 @@ async def shiprocket_book(req: ShiprocketBookRequest, user=Depends(get_current_u
         "weight_kg": weight, "weight_source": weight_source, "label_url": (lb or {}).get("label_url") or "",
         "booked_by": user["name"], "booked_at": datetime.now(timezone.utc).isoformat(),
     }
+    note = await _sr_charge_check(order, shipment, user)
     await ship_orders.update_one({"id": req.order_id}, {"$set": {
         "shiprocket_shipment": shipment, "courier_name": "Shiprocket",
         "updated_at": datetime.now(timezone.utc).isoformat()}})
-    return {"ok": True, "shipment": shipment}
+    return {"ok": True, "shipment": shipment, **({"note": note} if note else {})}
+
+
+async def _sr_charge_check(order: dict, shipment: dict, user) -> str:
+    """Read back what Shiprocket actually debited for the AWB just bought. If it is more than the
+    quote shown, keep both on the shipment, tell the booker and alert every admin - so a hidden
+    charge (like the coverage charge on CS-2292, CS-2425, CS-2497) is never missed again."""
+    try:
+        _, d = await _sr_call("GET", f"/orders/show/{shipment['sr_order_id']}")
+        ch = (((d or {}).get("data") or {}).get("awb_data") or {}).get("charges") or {}
+        charged = float(ch.get("freight_charges") or ch.get("applied_weight_amount") or 0)
+    except Exception as e:
+        logging.warning(f"shiprocket charge check {order.get('order_number')}: {e}")
+        return ""
+    if charged <= 0:
+        return ""
+    shipment["charged"] = round(charged, 2)
+    quoted = float(shipment.get("rate") or 0)
+    if charged <= quoted + 1:
+        return ""
+    extra = round(charged - quoted, 2)
+    shipment["overcharge"] = extra
+    msg = (f"{order.get('order_number')}: Shiprocket debited Rs {charged:.2f} for {shipment.get('courier_name')} "
+           f"(AWB {shipment.get('awb')}), Rs {extra:.2f} more than the Rs {quoted:.2f} shown when booking.")
+    try:
+        admins = [u["id"] async for u in db.users.find({"role": "admin"}, {"_id": 0, "id": 1})]
+        await db.admin_alerts.insert_one({
+            "id": str(uuid.uuid4()), "title": f"Shiprocket charged more than quoted - {order.get('order_number')}",
+            "message": msg + f" Booked by {user.get('name')}. Check it, or cancel the label if it is not worth it.",
+            "sent_by": "System", "sent_by_id": None, "order_id": order.get("id") or "", "customer_name": order.get("customer_name") or "",
+            "recipient_ids": admins, "recipient_roles": ["admin"], "acknowledgements": {},
+            "created_at": datetime.now(timezone.utc).isoformat(), "meta": {"type": "courier_overcharge"},
+        })
+    except Exception as e:
+        logging.error(f"overcharge alert: {e}")
+    return msg
 
 
 @api_router.post("/shiprocket/bulk-book")
