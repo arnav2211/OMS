@@ -83,6 +83,7 @@ export default function CourierCompare() {
   const [pincode, setPincode] = useState("");
   const [weight, setWeight] = useState("");
   const [cod, setCod] = useState(false);
+  const [value, setValue] = useState("");      // parcel value: Shiprocket adds a value coverage charge
   const [loading, setLoading] = useState(false);
   const [res, setRes] = useState(null);
 
@@ -100,7 +101,7 @@ export default function CourierCompare() {
         const opts = (r.data.options || []).map((o, i) => ({ ...o, cheapest: i === 0 && o.serviceable && !!o.total }));
         setRes({ ...r.data, options: opts, pincode: to, inbound: true });
       } else {
-        const r = await api.get("/rates/compare", { params: { pincode: to, weight: parseFloat(weight), cod } });
+        const r = await api.get("/rates/compare", { params: { pincode: to, weight: parseFloat(weight), cod, ...(parseFloat(value) > 0 ? { value: parseFloat(value) } : {}) } });
         setRes(r.data);
       }
     } catch (err) { toast.error(err.response?.data?.detail || "Could not compare right now"); }
@@ -146,6 +147,14 @@ export default function CourierCompare() {
               <Input value={weight} onChange={e => setWeight(e.target.value)} type="number" step="0.001" min="0" placeholder="2.5"
                      className="w-32 h-11 text-lg" data-testid="compare-weight" />
             </div>
+            {!(isAdmin && from) && (
+              <div>
+                <Label className="text-sm">Parcel value ₹</Label>
+                <Input value={value} onChange={e => setValue(e.target.value.replace(/[^\d.]/g, ""))} placeholder="order total"
+                       inputMode="decimal" className="w-32 h-11 text-lg" data-testid="compare-value"
+                       title="Shiprocket adds a coverage charge that depends on the parcel value" />
+              </div>
+            )}
             {!(isAdmin && from) && (
               <label className="flex items-center gap-2 h-11 cursor-pointer">
                 <Checkbox checked={cod} onCheckedChange={v => setCod(!!v)} /> <span className="text-sm">COD order</span>

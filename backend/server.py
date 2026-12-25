@@ -14244,7 +14244,7 @@ async def rates_inbound(origin: str, destination: str = "440025", weight: float 
 
 @api_router.get("/rates/compare")
 async def rates_compare(pincode: str, weight: float = 1.0, cod: bool = False, order_id: Optional[str] = None,
-                        user=Depends(get_current_user)):
+                        value: float = 0, user=Depends(get_current_user)):
     """Every courier for one pincode and weight, cheapest first, on a GST-inclusive basis.
     With order_id, Amazon is also asked about the order's real address: it reads the address text,
     not just the pincode, and can refuse an address in a pincode it otherwise serves."""
@@ -14253,8 +14253,8 @@ async def rates_compare(pincode: str, weight: float = 1.0, cod: bool = False, or
         raise HTTPException(status_code=400, detail="Enter a 6-digit pincode")
     weight = max(0.05, float(weight or 1))
     city, state = await _resolve_pincode_geo(pincode)
-    declared = 0.0
-    if order_id:      # Shiprocket adds a value-coverage charge on high-value parcels
+    declared = max(0.0, float(value or 0))     # parcel value typed on Compare Couriers
+    if order_id and not declared:      # Shiprocket adds a value-coverage charge on high-value parcels
         try:
             _o = await ship_orders.find_one({"id": order_id}, {"_id": 0})
             declared = float(_declared_value(_o) or 0) if _o else 0.0
@@ -14287,6 +14287,10 @@ async def rates_compare(pincode: str, weight: float = 1.0, cod: bool = False, or
                 if o["carrier"] == "Amazon Shipping":
                     o["serviceable"], o["note"] = False, AMAZON_ADDRESS_REFUSED
                     o.pop("total", None)
+    if not declared:
+        for o in options:
+            if o["carrier"] == "Shiprocket" and o.get("serviceable"):
+                o["warning"] = "Without the parcel value this leaves out Shiprocket's value coverage charge (about Rs 99 at Rs 5,000, Rs 126 at Rs 12,000) - enter the value"
     if cod:
         for o in options:
             if o["carrier"] in ("DTDC", "Anjani") and o.get("serviceable"):
