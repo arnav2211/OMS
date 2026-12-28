@@ -33,6 +33,17 @@ const CHECK_COLORS = {
 const CHECK_LABELS = { received: "Checked", pending: "Pending", pending_recheck: "Re-check" };
 const COURIER_OPTIONS = ["DTDC", "Anjani", "India Post", "Amazon", "Shiprocket", "Shipmozo", "XpressBees", "Delhivery B2B", "Others"];
 
+const SHIPMENT_KEYS = ["dtdc_shipment", "shiprocket_shipment", "shipmozo_shipment", "xpressbees_shipment", "delhivery_shipment", "delhivery_b2b_shipment", "amazon_shipment"];
+// AWB of a live courier booking on the order (cancelling a booking removes its *_shipment field)
+const bookedAwb = (o) => {
+  for (const k of SHIPMENT_KEYS) {
+    const sh = o[k];
+    const awb = sh && (sh.awb || sh.tracking_id || sh.lrn || sh.reference_number);
+    if (awb) return String(awb);
+  }
+  return "";
+};
+
 export default function AllOrders() {
   const { user } = useAuth();
   const [sp, setSp] = useSearchParams();
@@ -461,7 +472,11 @@ const [viewAll, setViewAll] = useState(sp.get("viewAll") === "true");
                         <TableCell className="text-sm whitespace-nowrap" data-testid={`shipping-method-${o.id}`}>
                           <div className="flex items-center gap-1.5">
                             <span>{o.shipping_method === "courier" ? courierLabel(o) : o.shipping_method === "transport" ? (o.transporter_name || "Transport") : o.shipping_method || "-"}</span>
-                            {o.packaging?.ready_to_book && o.status !== "dispatched" && (
+                            {o.status !== "dispatched" && bookedAwb(o) ? (
+                              <Badge className="bg-indigo-100 text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-300 text-[10px] px-1.5 py-0" title={`AWB ${bookedAwb(o)}`} data-testid={`booked-badge-${o.id}`}>
+                                Booked
+                              </Badge>
+                            ) : o.packaging?.ready_to_book && o.status !== "dispatched" && (
                               <Badge className="bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-400 text-[10px] px-1.5 py-0" title={`Weighed: ${o.packaging?.weight_kg || "?"} KG · ${o.packaging?.num_boxes || 1} box(es)`}>
                                 Ready to Book
                               </Badge>
