@@ -12,7 +12,7 @@ import {
   LogOut, Sun, Moon, Menu, X, Plus, UserCircle, Home, Search,
   FileText, TrendingUp, Bell, ShoppingBag, Megaphone,
   ChevronDown, Layers, IndianRupee, FileCheck, Rocket, Timer, Activity, CalendarDays, Tag,
-  Files, MoreVertical, PlayCircle,
+  Files, MoreVertical, PlayCircle, Printer,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
@@ -84,6 +84,7 @@ const NAV_ITEMS = {
     { label: "Compare Couriers", icon: Layers, path: "/compare-rates" },
     { label: "Book Shipments", icon: Rocket, path: "/book-shipments" },
     { label: "Stickers", icon: Tag, path: "/stickers" },
+    { label: "Sticker Sheets", icon: Printer, path: "/sticker-sheets" },
     { label: "Product Documents", icon: Files, path: "/documents" },
     { label: "Item Analytics", icon: TrendingUp, path: "/item-analytics" },
     { label: "Users", icon: Settings, path: "/users" },
@@ -94,6 +95,7 @@ const NAV_ITEMS = {
   ],
   media: [
     { label: "Stickers", icon: Tag, path: "/" },
+    { label: "Sticker Sheets", icon: Printer, path: "/sticker-sheets" },
     { label: "Product Documents", icon: Files, path: "/documents" },
     { label: "All Orders", icon: ClipboardList, path: "/all-orders" },
     { label: "Amazon & Flipkart", icon: ShoppingBag, path: "/amazon-orders" },
@@ -108,6 +110,7 @@ const NAV_ITEMS = {
     { label: "My Leave", icon: CalendarDays, path: "/my-leave" },
     { label: "Packing Live", icon: Activity, path: "/packing-live" },
     { label: "Amazon & Flipkart", icon: ShoppingBag, path: "/amazon-orders" },
+    { label: "Sticker Sheets", icon: Printer, path: "/sticker-sheets" },
     { label: "Compare Couriers", icon: Layers, path: "/compare-rates" },
     { label: "Book Shipments", icon: Rocket, path: "/book-shipments" },
     { label: "Courier Expenses", icon: IndianRupee, path: "/courier-expenses" },

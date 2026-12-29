@@ -18993,6 +18993,190 @@ async def order_stock_empty(order_id: str, req: FlowEmpty, user=Depends(get_curr
     return {"ok": True}
 
 
+# ============ AMAZON STICKER SHEETS (media/accounts/admin) ============
+# Exact-size sticker PDFs live in uploads/stickers/pdf (thumbnails in .../thumb), the catalog in
+# backend/stickers.csv (one row per Amazon SKU). Ordered stickers are packed gap-free onto A4
+# (shared cut lines); leftover paper is filled with the chosen filler stickers.
+STICKER_DIR = UPLOAD_DIR / "stickers"
+STICKER_ROLES = ("admin", "accounts", "media")
+_sticker_cat = {"mtime": None, "rows": []}
+
+
+def _sticker_catalog():
+    import csv
+    p = ROOT_DIR / "stickers.csv"
+    mt = p.stat().st_mtime if p.exists() else None
+    if _sticker_cat["mtime"] != mt:
+        rows, by = [], {}
+        if p.exists():
+            with open(p, encoding="utf-8-sig") as f:
+                for r in csv.DictReader(f):
+                    n = (r.get("sticker") or "").strip()
+                    if not n:
+                        continue
+                    if n not in by:
+                        by[n] = {"name": n, "product": r.get("product", ""), "size": r.get("size", ""),
+                                 "w": float(r["width_mm"]), "h": float(r["height_mm"]),
+                                 "mrp": r.get("mrp", ""), "skus": [],
+                                 "thumb": f"/api/uploads/stickers/thumb/{n}.png"}
+                        rows.append(by[n])
+                    by[n]["skus"].append({"sku": r.get("amazon_sku", ""), "per_order": int(r.get("stickers_per_order") or 1)})
+        _sticker_cat.update(mtime=mt, rows=rows)
+    return _sticker_cat["rows"]
+
+
+class _StkPage:
+    """MaxRects free-space packer for one A4 page (mm, origin top-left)."""
+    def __init__(self, W, H):
+        self.free = [(0.0, 0.0, W, H)]
+        self.put = []
+
+    def best(self, w, h, mode=0):
+        c = []
+        for x, y, fw, fh in self.free:
+            for rot, (a, b) in enumerate(((w, h), (h, w))):
+                if a <= fw + .01 and b <= fh + .01:
+                    k = min(fw - a, fh - b)
+                    key = {0: (y + b, x + a), 1: (rot == 0, y, x), 2: (k, y + b), 3: (rot, y, x)}[mode]
+                    c.append((key, x, y, a, b, rot))
+        return min(c) if c else None
+
+    def add(self, name, p, filler=False):
+        _, x, y, a, b, rot = p
+        self.put.append({"name": name, "x": round(x, 2), "y": round(y, 2), "w": a, "h": b, "rot": rot, "filler": filler})
+        f = []
+        for fx, fy, fw, fh in self.free:
+            if x >= fx + fw - .01 or x + a <= fx + .01 or y >= fy + fh - .01 or y + b <= fy + .01:
+                f.append((fx, fy, fw, fh)); continue
+            if x > fx + .01: f.append((fx, fy, x - fx, fh))
+            if x + a < fx + fw - .01: f.append((x + a, fy, fx + fw - x - a, fh))
+            if y > fy + .01: f.append((fx, fy, fw, y - fy))
+            if y + b < fy + fh - .01: f.append((fx, y + b, fw, fy + fh - y - b))
+        self.free = [r for i, r in enumerate(f) if not any(
+            j != i and q[0] <= r[0] + .01 and q[1] <= r[1] + .01 and q[0] + q[2] >= r[0] + r[2] - .01
+            and q[1] + q[3] >= r[1] + r[3] - .01 and (q != r or j < i) for j, q in enumerate(f))]
+
+
+def _sticker_layout(want: dict, fillers: list, margin: float):
+    sizes = {r["name"]: (r["w"], r["h"]) for r in _sticker_catalog()}
+    W, H = 210 - 2 * margin, 297 - 2 * margin
+    todo = sorted((n for n, q in want.items() for _ in range(q)), key=lambda n: -sizes[n][0] * sizes[n][1])
+    for n in set(todo):
+        w, h = sizes[n]
+        if not ((w <= W and h <= H) or (h <= W and w <= H)):
+            raise HTTPException(status_code=400, detail=f"{n} does not fit on A4 with a {margin} mm margin")
+    best = None
+    for mode in range(4):
+        P = []
+        for n in todo:
+            for p in P:
+                b = p.best(*sizes[n], mode)
+                if b: break
+            else:
+                p = _StkPage(W, H); P.append(p); b = p.best(*sizes[n], mode)
+            p.add(n, b)
+        score = (len(P), sum(s["w"] * s["h"] for s in P[-1].put) if P else 0)
+        if best is None or score < best[0]:
+            best = (score, P)
+    P = best[1] if best else []
+    extra = {}
+    fill = sorted([n for n in dict.fromkeys(fillers) if n in sizes], key=lambda n: -sizes[n][0] * sizes[n][1])
+    for p in P:
+        for n in fill:
+            while (b := p.best(*sizes[n])):
+                p.add(n, b, filler=True); extra[n] = extra.get(n, 0) + 1
+    used = sum(s["w"] * s["h"] for p in P for s in p.put)
+    return {"pages": [p.put for p in P], "extra": extra, "margin": margin,
+            "paper_used_pct": round(100 * used / (len(P) * 210 * 297), 1) if P else 0}
+
+
+class StickerSheetRequest(BaseModel):
+    items: Dict[str, int] = {}
+    fillers: List[str] = []
+    margin_mm: float = 3.0
+
+
+def _sticker_want(req: StickerSheetRequest):
+    names = {r["name"] for r in _sticker_catalog()}
+    want = {}
+    for n, q in (req.items or {}).items():
+        q = int(q or 0)
+        if q <= 0: continue
+        if n not in names:
+            raise HTTPException(status_code=400, detail=f"Unknown sticker: {n}")
+        want[n] = want.get(n, 0) + min(q, 500)
+    if not want:
+        raise HTTPException(status_code=400, detail="Pick at least one sticker")
+    return want, max(0.0, min(float(req.margin_mm or 0), 10.0))
+
+
+@api_router.get("/sticker-sheets/catalog")
+async def sticker_sheet_catalog(user=Depends(get_current_user)):
+    if user["role"] not in STICKER_ROLES:
+        raise HTTPException(status_code=403, detail="Not allowed")
+    return {"stickers": _sticker_catalog()}
+
+
+@api_router.post("/sticker-sheets/layout")
+async def sticker_sheet_layout(req: StickerSheetRequest, user=Depends(get_current_user)):
+    if user["role"] not in STICKER_ROLES:
+        raise HTTPException(status_code=403, detail="Not allowed")
+    want, margin = _sticker_want(req)
+    return await asyncio.to_thread(_sticker_layout, want, req.fillers or [], margin)
+
+
+def _sticker_pdf(lay: dict) -> bytes:
+    from pypdf import PdfReader, PdfWriter, PageObject, Transformation
+    from reportlab.pdfgen import canvas as _cv
+    MMp = 72 / 25.4
+    M = lay["margin"]
+    # cut lines drawn on top of the artwork
+    ob = io.BytesIO(); c = _cv.Canvas(ob, pagesize=(210 * MMp, 297 * MMp))
+    for page in lay["pages"]:
+        c.setStrokeColorRGB(.45, .45, .45); c.setLineWidth(.35)
+        for s in page:
+            c.rect((M + s["x"]) * MMp, (297 - M - s["y"] - s["h"]) * MMp, s["w"] * MMp, s["h"] * MMp, stroke=1, fill=0)
+        c.showPage()
+    c.save(); lines = PdfReader(io.BytesIO(ob.getvalue()))
+    src, out = {}, PdfWriter()
+    for i, page in enumerate(lay["pages"]):
+        pg = PageObject.create_blank_page(width=210 * MMp, height=297 * MMp)
+        for s in page:
+            if s["name"] not in src:
+                f = STICKER_DIR / "pdf" / f"{s['name']}.pdf"
+                if not f.exists():
+                    raise HTTPException(status_code=500, detail=f"Sticker file missing on server: {s['name']}")
+                src[s["name"]] = PdfReader(str(f)).pages[0]
+            sp = src[s["name"]]; mb = sp.mediabox
+            sw, sh = float(mb.width), float(mb.height)
+            X, Y = (M + s["x"]) * MMp, (297 - M - s["y"] - s["h"]) * MMp
+            w, h = s["w"] * MMp, s["h"] * MMp
+            t = Transformation().translate(-float(mb.left), -float(mb.bottom))
+            if s["rot"]:
+                t = t.rotate(90).translate(sh, 0).scale(w / sh, h / sw)
+            else:
+                t = t.scale(w / sw, h / sh)
+            pg.merge_transformed_page(sp, t.translate(X, Y), over=True, expand=False)
+        pg.merge_page(lines.pages[i], over=True)
+        out.add_page(pg)
+    out.compress_identical_objects(remove_identicals=True, remove_orphans=True)
+    bo = io.BytesIO(); out.write(bo)
+    return bo.getvalue()
+
+
+@api_router.post("/sticker-sheets/pdf")
+async def sticker_sheet_pdf(req: StickerSheetRequest, user=Depends(get_current_user)):
+    if user["role"] not in STICKER_ROLES:
+        raise HTTPException(status_code=403, detail="Not allowed")
+    want, margin = _sticker_want(req)
+    lay = await asyncio.to_thread(_sticker_layout, want, req.fillers or [], margin)
+    data = await asyncio.to_thread(_sticker_pdf, lay)
+    stamp = datetime.now(IST).strftime("%d%m-%H%M")
+    return StreamingResponse(io.BytesIO(data), media_type="application/pdf",
+                             headers={"Content-Disposition": f'inline; filename="stickers-{stamp}.pdf"',
+                                      "X-Sticker-Pages": str(len(lay["pages"]))})
+
+
 app.include_router(api_router)
 app.add_middleware(FormulationGuard)
 app.mount("/api/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
