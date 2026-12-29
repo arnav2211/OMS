@@ -4,12 +4,13 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import { Checkbox } from "@/components/ui/checkbox";
 import { toast } from "sonner";
-import { Printer, Search, Minus, Plus, Trash2, Loader2 } from "lucide-react";
+import { Printer, Search, Minus, Plus, Trash2, Loader2, Download } from "lucide-react";
 
 const FILL_KEY = "sticker_sheet_fillers_v1";
 const MARGIN_KEY = "sticker_sheet_margin_v1";
+const MODE_KEY = "sticker_sheet_fill_mode_v1";
+const inch = (mm) => (mm / 25.4).toFixed(2);
 const DEFAULT_FILLERS = ["Eucalyptus 50ml", "Eucalyptus 30ml", "Eucalyptus 10ml"];
 const SIZE_ORDER = ["10ml", "30ml", "50ml", "100ml", "250ml", "500ml", "1L"];
 const imgUrl = (p) => encodeURI(`${process.env.REACT_APP_BACKEND_URL || ""}${p}`);
@@ -50,7 +51,8 @@ export default function StickerSheets() {
   const [q, setQ] = useState("");
   const [sizeFilter, setSizeFilter] = useState("all");
   const [qty, setQty] = useState({});
-  const [fillOn, setFillOn] = useState(true);
+  const [fillMode, setFillMode] = useState(() => readJSON(MODE_KEY, "bestsellers"));
+  const [bestsellers, setBestsellers] = useState([]);
   const [fillers, setFillers] = useState(() => readJSON(FILL_KEY, DEFAULT_FILLERS));
   const [margin, setMargin] = useState(() => readJSON(MARGIN_KEY, 3));
   const [layout, setLayout] = useState(null);
@@ -60,12 +62,13 @@ export default function StickerSheets() {
 
   useEffect(() => {
     api.get("/sticker-sheets/catalog")
-      .then((r) => setCatalog(r.data.stickers || []))
+      .then((r) => { setCatalog(r.data.stickers || []); setBestsellers(r.data.bestsellers || []); })
       .catch(() => toast.error("Could not load stickers"))
       .finally(() => setLoading(false));
   }, []);
 
   useEffect(() => { try { localStorage.setItem(FILL_KEY, JSON.stringify(fillers)); } catch { /* ignore */ } }, [fillers]);
+  useEffect(() => { try { localStorage.setItem(MODE_KEY, JSON.stringify(fillMode)); } catch { /* ignore */ } }, [fillMode]);
   useEffect(() => { try { localStorage.setItem(MARGIN_KEY, JSON.stringify(margin)); } catch { /* ignore */ } }, [margin]);
 
   const thumbs = useMemo(() => Object.fromEntries(catalog.map((s) => [s.name, imgUrl(s.thumb)])), [catalog]);
@@ -73,9 +76,10 @@ export default function StickerSheets() {
   const totalSelected = selected.reduce((a, [, n]) => a + n, 0);
   const body = useMemo(() => ({
     items: Object.fromEntries(selected),
-    fillers: fillOn ? fillers : [],
+    fillers: fillMode === "custom" ? fillers : [],
+    filler_mode: fillMode,
     margin_mm: Number(margin) || 0,
-  }), [selected, fillOn, fillers, margin]);
+  }), [selected, fillMode, fillers, margin]);
 
   // live preview of the A4 pages
   useEffect(() => {
@@ -160,7 +164,18 @@ export default function StickerSheets() {
                         <img src={thumbs[s.name]} alt={s.name} loading="lazy" className="max-h-24 max-w-full object-contain" />
                       </button>
                       <div className="text-xs font-medium leading-tight">{s.name}</div>
-                      <div className="text-[10px] text-muted-foreground">{s.w}×{s.h} mm · MRP ₹{s.mrp}</div>
+                      <div className="text-[10px] text-muted-foreground" data-testid={`sticker-size-label-${s.name}`}>
+                        {s.w} × {s.h} mm ({inch(s.w)} × {inch(s.h)} in) · MRP ₹{s.mrp}
+                        {s.sold_90d > 0 && <span className="ml-1 text-emerald-700 dark:text-emerald-400">· {s.sold_90d} sold/90d</span>}
+                      </div>
+                      <div className="flex gap-1">
+                        <a href={imgUrl(s.pdf)} download={`${s.name}.pdf`} target="_blank" rel="noreferrer" className="flex-1" data-testid={`sticker-dl-pdf-${s.name}`}>
+                          <Button size="sm" variant="outline" className="h-6 w-full text-[10px] px-1"><Download className="w-3 h-3 mr-0.5" />PDF</Button>
+                        </a>
+                        <a href={imgUrl(s.png)} download={`${s.name}.png`} target="_blank" rel="noreferrer" className="flex-1" data-testid={`sticker-dl-png-${s.name}`}>
+                          <Button size="sm" variant="outline" className="h-6 w-full text-[10px] px-1"><Download className="w-3 h-3 mr-0.5" />PNG</Button>
+                        </a>
+                      </div>
                       <div className="flex items-center gap-1">
                         <Button size="icon" variant="outline" className="h-7 w-7" onClick={() => setN(s.name, n - 1)} disabled={!n} data-testid={`sticker-minus-${s.name}`}><Minus className="w-3 h-3" /></Button>
                         <Input type="number" min={0} value={n || ""} placeholder="0" onChange={(e) => setN(s.name, parseInt(e.target.value, 10))}
@@ -199,11 +214,18 @@ export default function StickerSheets() {
               ) : <div className="text-sm text-muted-foreground">Nothing picked yet.</div>}
 
               <div className="border-t pt-2 space-y-2">
-                <label className="flex items-center gap-2 text-sm font-medium">
-                  <Checkbox checked={fillOn} onCheckedChange={(v) => setFillOn(!!v)} data-testid="sticker-fill-toggle" />
-                  Fill leftover paper with spare stickers
-                </label>
-                {fillOn && (
+                <div className="text-sm font-medium">Fill leftover paper with</div>
+                <div className="flex flex-wrap gap-1">
+                  {[["bestsellers", "Best sellers (auto)"], ["custom", "Choose myself"], ["none", "Nothing"]].map(([k, l]) => (
+                    <Button key={k} size="sm" variant={fillMode === k ? "default" : "outline"} className="h-7 text-xs" onClick={() => setFillMode(k)} data-testid={`sticker-fill-${k}`}>{l}</Button>
+                  ))}
+                </div>
+                {fillMode === "bestsellers" && (
+                  <div className="text-[11px] text-muted-foreground">
+                    Top {bestsellers.length} Amazon sellers of the last 90 days, mixed: {bestsellers.join(", ") || "no sales data yet"}
+                  </div>
+                )}
+                {fillMode === "custom" && (
                   <div className="space-y-1">
                     <div className="text-[11px] text-muted-foreground">Spare stickers used to fill gaps (biggest that fits first):</div>
                     <div className="flex flex-wrap gap-1 max-h-28 overflow-auto">

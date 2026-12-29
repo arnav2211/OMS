@@ -19018,7 +19018,9 @@ def _sticker_catalog():
                         by[n] = {"name": n, "product": r.get("product", ""), "size": r.get("size", ""),
                                  "w": float(r["width_mm"]), "h": float(r["height_mm"]),
                                  "mrp": r.get("mrp", ""), "skus": [],
-                                 "thumb": f"/api/uploads/stickers/thumb/{n}.png"}
+                                 "thumb": f"/api/uploads/stickers/thumb/{n}.png",
+                                 "pdf": f"/api/uploads/stickers/pdf/{n}.pdf",
+                                 "png": f"/api/uploads/stickers/png/{n}.png"}
                         rows.append(by[n])
                     by[n]["skus"].append({"sku": r.get("amazon_sku", ""), "per_order": int(r.get("stickers_per_order") or 1)})
         _sticker_cat.update(mtime=mt, rows=rows)
@@ -19057,7 +19059,27 @@ class _StkPage:
             and q[1] + q[3] >= r[1] + r[3] - .01 and (q != r or j < i) for j, q in enumerate(f))]
 
 
-def _sticker_layout(want: dict, fillers: list, margin: float):
+_sticker_sales_cache = {"at": 0.0, "data": {}}
+STICKER_BESTSELLER_COUNT = 10
+
+
+async def _sticker_sales(days: int = 90) -> dict:
+    """Amazon units sold per sticker over the last `days` (pack-of-2 SKUs count 2 stickers); cached 10 min."""
+    if time.time() - _sticker_sales_cache["at"] < 600:
+        return _sticker_sales_cache["data"]
+    sku = {x["sku"]: (r["name"], x["per_order"]) for r in _sticker_catalog() for x in r["skus"] if x["sku"]}
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    c = {}
+    async for o in db.amazon_orders.find({"status": {"$ne": "cancelled"}, "created_at": {"$gte": since}}, {"_id": 0, "items.sku": 1, "items.quantity": 1}):
+        for it in o.get("items") or []:
+            hit = sku.get(it.get("sku") or "")
+            if hit:
+                c[hit[0]] = c.get(hit[0], 0) + hit[1] * int(it.get("quantity") or 1)
+    _sticker_sales_cache.update(at=time.time(), data=c)
+    return c
+
+
+def _sticker_layout(want: dict, fillers: list, margin: float, mix: bool = False):
     sizes = {r["name"]: (r["w"], r["h"]) for r in _sticker_catalog()}
     W, H = 210 - 2 * margin, 297 - 2 * margin
     todo = sorted((n for n, q in want.items() for _ in range(q)), key=lambda n: -sizes[n][0] * sizes[n][1])
@@ -19080,11 +19102,22 @@ def _sticker_layout(want: dict, fillers: list, margin: float):
             best = (score, P)
     P = best[1] if best else []
     extra = {}
-    fill = sorted([n for n in dict.fromkeys(fillers) if n in sizes], key=lambda n: -sizes[n][0] * sizes[n][1])
-    for p in P:
-        for n in fill:
-            while (b := p.best(*sizes[n])):
-                p.add(n, b, filler=True); extra[n] = extra.get(n, 0) + 1
+    fill = [n for n in dict.fromkeys(fillers) if n in sizes]
+    if not mix:      # biggest spare first, each until it no longer fits
+        fill.sort(key=lambda n: -sizes[n][0] * sizes[n][1])
+        for p in P:
+            for n in fill:
+                while (b := p.best(*sizes[n])):
+                    p.add(n, b, filler=True); extra[n] = extra.get(n, 0) + 1
+    else:            # best sellers: one of each in sales order, round after round, so the spares are a mix
+        for p in P:
+            placed = True
+            while placed:
+                placed = False
+                for n in fill:
+                    b = p.best(*sizes[n])
+                    if b:
+                        p.add(n, b, filler=True); extra[n] = extra.get(n, 0) + 1; placed = True
     used = sum(s["w"] * s["h"] for p in P for s in p.put)
     return {"pages": [p.put for p in P], "extra": extra, "margin": margin,
             "paper_used_pct": round(100 * used / (len(P) * 210 * 297), 1) if P else 0}
@@ -19093,6 +19126,7 @@ def _sticker_layout(want: dict, fillers: list, margin: float):
 class StickerSheetRequest(BaseModel):
     items: Dict[str, int] = {}
     fillers: List[str] = []
+    filler_mode: str = "bestsellers"     # "bestsellers" (top Amazon sellers, last 90 days) | "custom" | "none"
     margin_mm: float = 3.0
 
 
@@ -19114,7 +19148,19 @@ def _sticker_want(req: StickerSheetRequest):
 async def sticker_sheet_catalog(user=Depends(get_current_user)):
     if user["role"] not in STICKER_ROLES:
         raise HTTPException(status_code=403, detail="Not allowed")
-    return {"stickers": _sticker_catalog()}
+    sales = await _sticker_sales()
+    top = [n for n, _ in sorted(sales.items(), key=lambda kv: -kv[1])[:STICKER_BESTSELLER_COUNT]]
+    return {"stickers": [{**r, "sold_90d": sales.get(r["name"], 0)} for r in _sticker_catalog()], "bestsellers": top}
+
+
+async def _sticker_fillers(req: "StickerSheetRequest"):
+    mode = (req.filler_mode or "custom").lower()
+    if mode == "none":
+        return [], False
+    if mode == "bestsellers":
+        sales = await _sticker_sales()
+        return [n for n, _ in sorted(sales.items(), key=lambda kv: -kv[1])[:STICKER_BESTSELLER_COUNT]], True
+    return req.fillers or [], False
 
 
 @api_router.post("/sticker-sheets/layout")
@@ -19122,7 +19168,8 @@ async def sticker_sheet_layout(req: StickerSheetRequest, user=Depends(get_curren
     if user["role"] not in STICKER_ROLES:
         raise HTTPException(status_code=403, detail="Not allowed")
     want, margin = _sticker_want(req)
-    return await asyncio.to_thread(_sticker_layout, want, req.fillers or [], margin)
+    fl, mix = await _sticker_fillers(req)
+    return await asyncio.to_thread(_sticker_layout, want, fl, margin, mix)
 
 
 def _sticker_pdf(lay: dict) -> bytes:
@@ -19169,7 +19216,8 @@ async def sticker_sheet_pdf(req: StickerSheetRequest, user=Depends(get_current_u
     if user["role"] not in STICKER_ROLES:
         raise HTTPException(status_code=403, detail="Not allowed")
     want, margin = _sticker_want(req)
-    lay = await asyncio.to_thread(_sticker_layout, want, req.fillers or [], margin)
+    fl, mix = await _sticker_fillers(req)
+    lay = await asyncio.to_thread(_sticker_layout, want, fl, margin, mix)
     data = await asyncio.to_thread(_sticker_pdf, lay)
     stamp = datetime.now(IST).strftime("%d%m-%H%M")
     return StreamingResponse(io.BytesIO(data), media_type="application/pdf",
