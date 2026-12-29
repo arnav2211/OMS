@@ -381,7 +381,7 @@ export default function AmazonBookPanel() {
 
       {/* Confirmation — nothing is purchased until this is confirmed */}
       <Dialog open={!!confirm} onOpenChange={(o) => { if (!o && !booking) { setConfirm(null); setSelectedRate(null); } }}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-w-lg [&>*]:min-w-0">
           <DialogHeader>
             <DialogTitle>Confirm Amazon Booking</DialogTitle>
             <DialogDescription>

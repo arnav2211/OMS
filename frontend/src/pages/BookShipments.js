@@ -842,7 +842,7 @@ export default function BookShipments() {
 
       {/* Bulk review — every order's fare, weight, payment mode and carrier, before anything is bought */}
       <Dialog open={!!review} onOpenChange={(v) => { if (!v && bulkBusy !== "book") setReview(null); }}>
-        <DialogContent className="max-w-5xl max-h-[92vh] overflow-y-auto">
+        <DialogContent className="max-w-5xl max-h-[92vh] overflow-y-auto overflow-x-hidden [&>*]:min-w-0">
           <DialogHeader>
             <DialogTitle>Review before booking — {reviewRows.length} order{reviewRows.length === 1 ? "" : "s"}</DialogTitle>
             <DialogDescription>Check the fare, weight and payment mode of every order. Every order lists all couriers from every provider, cheapest first - pick any. Nothing is booked until you press the button below.</DialogDescription>
@@ -999,7 +999,7 @@ export default function BookShipments() {
 
       {/* Confirmation — nothing is purchased until this is confirmed */}
       <Dialog open={!!confirm} onOpenChange={(v) => { if (!v && !booking) closeConfirm(); }}>
-        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto overflow-x-hidden [&>*]:min-w-0">
           <DialogHeader>
             <DialogTitle>Confirm {confirm?.courier} Booking</DialogTitle>
             <DialogDescription>
