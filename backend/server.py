@@ -827,6 +827,7 @@ MEDIA_ALLOWED_PREFIXES = (
     "/api/auth/",
     "/api/media/",
     "/api/courier-status/",     # live tracking of the orders they work on
+    "/api/sticker-sheets/",     # Amazon sticker sheets: catalog, layout preview, print PDF (read-only, no data changes)
 )
 # ...plus a read-only view of all orders (as admin sees them), and dispatching.
 MEDIA_READ_PREFIXES = ("/api/orders", "/api/amazon/orders", "/api/amazon/sp/status", "/api/amazon/history/status", "/api/settings", "/api/packaging-staff", "/api/work/packed-by",
