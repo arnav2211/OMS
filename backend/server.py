@@ -15239,6 +15239,26 @@ def _spapi_meta(o: dict) -> dict:
     }
 
 
+async def _spapi_business(amazon_order_id: str) -> dict:
+    """Amazon Business buyer: company legal name and GSTIN (owner, 30 Dec 2026: note the
+    GST number and company of business customers - useful later). buyerInfo gives
+    BuyerTaxInfo without the restricted role. {} when Amazon has nothing."""
+    try:
+        b = await _spapi_get(f"/orders/v0/orders/{amazon_order_id}/buyerInfo", {})
+    except Exception as e:
+        logging.warning(f"Amazon buyerInfo {amazon_order_id}: {e}")
+        return {}
+    tax = b.get("BuyerTaxInfo") or {}
+    cls = [{"name": c.get("Name") or "", "value": c.get("Value") or ""}
+           for c in (tax.get("TaxClassifications") or []) if c.get("Value")]
+    gstin = next((c["value"] for c in cls if "GST" in c["name"].upper()), "")
+    out = {"company": (tax.get("CompanyLegalName") or "").strip(), "gstin": gstin.strip().upper(),
+           "taxing_region": tax.get("TaxingRegion") or ""}
+    if cls:
+        out["tax_classifications"] = cls
+    return {k: v for k, v in out.items() if v}
+
+
 async def _spapi_build_order(o: dict) -> dict:
     items_payload = await _spapi_get(f"/orders/v0/orders/{o['AmazonOrderId']}/orderItems", {})
     items = []
@@ -15275,6 +15295,8 @@ async def _spapi_build_order(o: dict) -> dict:
         "dispatch": {},
         "source": "sp_api",
         **_spapi_meta(o),
+        **({"is_business": True, "business": await _spapi_business(o["AmazonOrderId"])}
+           if o.get("IsBusinessOrder") else {}),
         "created_at": now, "updated_at": now,
     }
 
@@ -15513,6 +15535,9 @@ async def _spapi_sync(lookback_hours: Optional[int] = None) -> dict:
                     await asyncio.sleep(2)                                # orderItems rate limit
                 continue
             upd = {**_spapi_meta(o), "updated_at": now.isoformat()}
+            if o.get("IsBusinessOrder") and not existing.get("is_business"):
+                # Orders imported before business details were saved (30 Dec 2026).
+                upd.update({"is_business": True, "business": await _spapi_business(aid)})
             gone = (st == "Shipped") if not o.get("EasyShipShipmentStatus") \
                 else (o.get("EasyShipShipmentStatus") in SPAPI_EASYSHIP_GONE)
             if st == "Canceled" and existing.get("status") not in ("dispatched", "cancelled"):

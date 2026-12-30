@@ -303,7 +303,11 @@ export default function AmazonOrders() {
                         </div>
                       )}
                     </TableCell>
-                    <TableCell className="text-sm">{o.customer_name}{o.repeat_customer && (
+                    <TableCell className="text-sm">{o.customer_name}{o.is_business && (
+                      <Badge variant="outline" className="ml-1.5 border-indigo-400 text-indigo-700 text-[10px] px-1.5 py-0" title={[o.business?.company, o.business?.gstin ? `GSTIN ${o.business.gstin}` : "No GSTIN given"].filter(Boolean).join(" · ")} data-testid="amazon-business-badge">
+                        Business{o.business?.gstin ? " · GST" : ""}
+                      </Badge>
+                    )}{o.repeat_customer && (
                       <Badge variant="outline" className="ml-1.5 border-emerald-400 text-emerald-700 text-[10px] px-1.5 py-0" title={`Same buyer (${(o.repeat_match || []).join(", ") || "match"}): ${(o.repeat_orders || []).join(", ")}`} data-testid="amazon-repeat-badge">
                         Repeat · {o.repeat_n}/{(o.repeat_orders || []).length}
                       </Badge>
