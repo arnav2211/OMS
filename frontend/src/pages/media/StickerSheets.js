@@ -58,6 +58,7 @@ export default function StickerSheets() {
   const [layout, setLayout] = useState(null);
   const [laying, setLaying] = useState(false);
   const [printing, setPrinting] = useState(false);
+  const [ready, setReady] = useState(null); // { url, name } of the last made PDF
   const reqId = useRef(0);
 
   useEffect(() => {
@@ -105,16 +106,24 @@ export default function StickerSheets() {
   const setN = (name, n) => setQty((p) => ({ ...p, [name]: Math.max(0, Math.min(500, Number.isFinite(n) ? n : 0)) }));
   const toggleFiller = (name) => setFillers((p) => (p.includes(name) ? p.filter((x) => x !== name) : [...p, name]));
 
+  // The PDF is fetched first and then saved with a download link (works in every
+  // browser). Opening a blank tab before the fetch and pointing it at the file
+  // left staff on about:blank, because Chrome/Edge block that.
   const printPdf = async () => {
     setPrinting(true);
-    const win = window.open("", "_blank");
     try {
       const r = await api.post("/sticker-sheets/pdf", body, { responseType: "blob" });
+      const cd = r.headers?.["content-disposition"] || "";
+      const m = cd.match(/filename="?([^";]+)"?/i);
+      const name = m ? m[1] : `stickers-${Date.now()}.pdf`;
       const url = URL.createObjectURL(new Blob([r.data], { type: "application/pdf" }));
-      if (win) win.location.href = url; else window.open(url, "_blank");
-      toast.success("Print at 100% / Actual size (not Fit to page)");
+      if (ready?.url) URL.revokeObjectURL(ready.url);
+      setReady({ url, name });
+      const a = document.createElement("a");
+      a.href = url; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      toast.success("PDF downloaded. Open it and print at 100% / Actual size (not Fit to page)");
     } catch (e) {
-      if (win) win.close();
       let msg = "Could not make the PDF";
       try { msg = JSON.parse(await e.response.data.text()).detail || msg; } catch { /* ignore */ }
       toast.error(msg);
@@ -258,8 +267,19 @@ export default function StickerSheets() {
               </div>
               <Button className="w-full" onClick={printPdf} disabled={!selected.length || printing || laying} data-testid="sticker-print-btn">
                 {printing ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Printer className="w-4 h-4 mr-2" />}
-                Print / Download PDF
+                {printing ? "Making PDF..." : "Print / Download PDF"}
               </Button>
+              {ready && !printing && (
+                <div className="flex gap-2" data-testid="sticker-pdf-ready">
+                  <Button variant="outline" size="sm" className="flex-1" data-testid="sticker-open-pdf"
+                          onClick={() => window.open(ready.url, "_blank")}>
+                    <Printer className="w-4 h-4 mr-1" /> Open PDF to print
+                  </Button>
+                  <Button variant="outline" size="sm" className="flex-1" asChild>
+                    <a href={ready.url} download={ready.name} data-testid="sticker-save-pdf"><Download className="w-4 h-4 mr-1" /> Save again</a>
+                  </Button>
+                </div>
+              )}
               <div className="text-[11px] text-muted-foreground">Print at <b>100% / Actual size</b>, never "Fit to page", or the stickers come out the wrong size.</div>
             </CardContent>
           </Card>
