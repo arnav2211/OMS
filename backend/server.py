@@ -7463,6 +7463,9 @@ def _amz_clean_lines(block: str) -> list:
     return out
 
 
+OUR_GSTIN_AMZ = "27AGIPA3784B1ZO"     # Mangalam Agro, the seller on Amazon invoices
+
+
 def parse_amazon_buyer_pdf(raw: bytes) -> dict:
     """Buyer name / street / pincode / phone per Amazon order id, from either
     the Seller Central packing slip ("Ship to:" ... "Order ID:") or Amazon's
@@ -7479,14 +7482,24 @@ def parse_amazon_buyer_pdf(raw: bytes) -> dict:
         if len(lines) >= 2 and oid not in found:
             found[oid] = {"name": lines[0], "lines": lines[1:], "phone": re.sub(r"\D", "", ph.group(1))[-10:] if ph else ""}
     # Tax invoice (one chunk per invoice, several may share a page)
+    gstins = {}
     for chunk in re.split(r"Tax Invoice/Bill of Supply", text):
         om = re.search(r"Order Number\s*:\s*" + _AMZ_OID, chunk)
+        # A business buyer who claims GST gets their GSTIN printed on the invoice;
+        # any GSTIN on it that is not ours is the buyer's (owner, 30 Dec 2026).
+        if om:
+            other = [g for g in re.findall(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b", chunk) if g != OUR_GSTIN_AMZ]
+            if other:
+                gstins[om.group(1)] = other[0]
         am = re.search(r"Shipping Address\s*:\s*\n(.*?)(?:State/UT Code|Place of supply|$)", chunk, re.S)
         if not om or not am or om.group(1) in found:
             continue
         lines = _amz_clean_lines(am.group(1))
         if len(lines) >= 2:
             found[om.group(1)] = {"name": lines[0], "lines": lines[1:], "phone": ""}
+    for oid, g in gstins.items():
+        if oid in found:
+            found[oid]["gstin"] = g
     for v in found.values():
         pins = re.findall(r"\b(\d{6})\b", " ".join(v["lines"]))
         v["pincode"] = pins[-1] if pins else ""
@@ -7695,6 +7708,9 @@ async def _amazon_enrich(parsed: dict, user: dict) -> dict:
                "buyer_pincode": p["pincode"] or api_pin}
         if p["phone"]:
             upd["phone"] = _pii_enc(p["phone"])
+        if p.get("gstin"):
+            upd["is_business"] = True
+            upd["business"] = {**(o.get("business") or {}), "gstin": p["gstin"]}
         if o.get("ship_type") == "self_ship" and p["phone"] and not (o.get("ship_to") or {}).get("line1"):
             cm = re.match(r"\s*(.*?),\s*(.*?)\s*-\s*\d{6}", public or "")
             upd["ship_to"] = {"name": _pii_enc(p["name"]), "line1": _pii_enc(", ".join(l for l in p["lines"][:-1]) or p["address"]),
