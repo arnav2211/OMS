@@ -17,6 +17,7 @@ import {
 import { toast } from "sonner";
 import { Link } from "react-router-dom";
 import SalesLeaderboard from "@/components/SalesLeaderboard";
+import SalesTrendChart from "@/components/SalesTrendChart";
 import {
   BarChart3, Users, Settings, ShoppingCart, IndianRupee, Package, TrendingUp,
   Eye, EyeOff, UserPlus, UserX, Trash2, RefreshCw, ChevronDown, CheckCircle, ShieldCheck,
@@ -286,6 +287,8 @@ export default function AdminDashboard() {
       <h1 className="text-xl sm:text-2xl font-bold tracking-tight">Admin Dashboard</h1>
 
       <SalesLeaderboard />
+
+      <SalesTrendChart admin />
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <div className="overflow-x-auto pb-1">

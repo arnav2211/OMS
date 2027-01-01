@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { useFieldDuty, nativeApp, FIELD_APK_URL } from "@/pages/field/FieldDuty";
 import VisitForm from "@/pages/field/VisitForm";
+import SalesTrendChart from "@/components/SalesTrendChart";
 
 const inr = (n) => `₹${Math.round(n || 0).toLocaleString("en-IN")}`;
 
@@ -102,6 +103,8 @@ export default function FieldHome() {
       </section>
 
       <Link to="/visits" className="block text-center text-sm font-medium text-primary">See all visits →</Link>
+
+      <SalesTrendChart />
       <p className="flex items-center justify-center gap-1 text-[11px] text-muted-foreground"><IndianRupee className="h-3 w-3" /> Orders you create go to packing and dispatch as usual.</p>
 
       <VisitForm open={!!visitFor} initial={visitFor && visitFor.customer_name ? { ...visitFor, id: undefined } : null}

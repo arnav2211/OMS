@@ -13,6 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import SalesLeaderboard from "@/components/SalesLeaderboard";
+import SalesTrendChart from "@/components/SalesTrendChart";
 
 const STATUS_STYLES = {
   new: "status-new",
@@ -125,6 +126,8 @@ export default function TelecallerDashboard() {
       </div>
 
       <SalesLeaderboard />
+
+      <SalesTrendChart />
 
       {/* Notification Box */}
       {notifications.length > 0 && (

@@ -786,7 +786,7 @@ FIELD_OMS_RE = re.compile(
     r"|upload|scan-barcode|slip-orientation|uploads/rotate"
     r"|gst-verify/[^/]+|items/suggest|items/spellcheck"
     r")$")
-FIELD_GET_ONLY = ("/api/settings", "/api/packaging-staff")
+FIELD_GET_ONLY = ("/api/settings", "/api/packaging-staff", "/api/reports/sales-trend")
 _FIELD_KEYWORDS = {"count", "my-notifications"}
 
 
@@ -5578,6 +5578,58 @@ async def _lb_message(me: dict, board: list, period: str, label: str, days_left:
         text = _lb_fallback(me, board, label)
     await db.leaderboard_messages.update_one({"key": key}, {"$set": {"key": key, "text": text, "at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
     return text
+
+
+@api_router.get("/reports/sales-trend")
+async def sales_trend(user_id: Optional[str] = None, user=Depends(get_current_user)):
+    """Monthly sales for the last 12 months (current month included), IST months.
+    Sales = product value before GST/shipping (order subtotal), like the leaderboard;
+    cancelled and resend orders are left out. An executive always gets his own line;
+    admin gets the company total, or one executive's line with user_id."""
+    role = user["role"]
+    if role in ("telecaller", "field_executive"):
+        uid = user["id"]
+    elif role == "admin":
+        uid = user_id or None
+    else:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    now_ist = datetime.now(IST)
+    first = now_ist.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    months = []
+    y, m = first.year, first.month
+    for _ in range(12):
+        months.append((y, m))
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    months.reverse()
+    start = first.replace(year=months[0][0], month=months[0][1])
+    buckets = {k: {"sales": 0.0, "orders": 0} for k in months}
+    q = {"status": {"$ne": "cancelled"}, **NOT_RESEND, "created_at": {"$gte": start.astimezone(timezone.utc).isoformat()}}
+    if uid:
+        q["telecaller_id"] = uid
+    async for o in db.orders.find(q, {"_id": 0, "created_at": 1, "subtotal": 1}):
+        try:
+            dt = datetime.fromisoformat(str(o.get("created_at")).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.astimezone(IST)
+        except Exception:
+            continue
+        b = buckets.get((dt.year, dt.month))
+        if b is not None:
+            b["sales"] += float(o.get("subtotal") or 0)
+            b["orders"] += 1
+    points = [{"month": f"{yy}-{mm:02d}", "label": datetime(yy, mm, 1).strftime("%b %y"),
+               "sales": round(buckets[(yy, mm)]["sales"], 2), "orders": buckets[(yy, mm)]["orders"]} for yy, mm in months]
+    out = {"scope": "me" if role != "admin" else ("user" if uid else "total"), "points": points,
+           "total": round(sum(p["sales"] for p in points), 2), "orders": sum(p["orders"] for p in points)}
+    if role == "admin":
+        out["executives"] = [u async for u in db.users.find(
+            {"role": {"$in": ["telecaller", "field_executive"]}, "active": {"$ne": False}},
+            {"_id": 0, "id": 1, "name": 1, "role": 1}).sort("name", 1)]
+        if uid:
+            u = await db.users.find_one({"id": uid}, {"_id": 0, "name": 1})
+            out["name"] = (u or {}).get("name") or ""
+    return out
 
 
 @api_router.get("/leaderboard")
