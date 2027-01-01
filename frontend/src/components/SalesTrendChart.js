@@ -19,7 +19,7 @@ function Tip({ active, payload }) {
   if (!active || !payload?.length) return null;
   const p = payload[0].payload;
   return (
-    <div className="rounded-lg border bg-white px-3 py-2 text-xs shadow-md">
+    <div className="rounded-lg border bg-popover text-popover-foreground px-3 py-2 text-xs shadow-md">
       <p className="font-semibold">{p.label}</p>
       <p>{inr(p.sales)}</p>
       <p className="text-muted-foreground">{p.orders} orders</p>
@@ -63,7 +63,7 @@ export default function SalesTrendChart({ admin = false }) {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h2 className="text-base sm:text-lg font-bold tracking-tight flex items-center gap-2">
-              <TrendingUp className="w-5 h-5 text-indigo-600" /> {title}
+              <TrendingUp className="w-5 h-5 text-indigo-600 dark:text-indigo-400" /> {title}
             </h2>
             <p className="text-xs text-muted-foreground">Product value before GST and shipping, cancelled orders left out</p>
           </div>
@@ -78,20 +78,20 @@ export default function SalesTrendChart({ admin = false }) {
 
         {cur && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-sm">
-            <div className="rounded-lg bg-indigo-50 p-2">
+            <div className="rounded-lg border bg-indigo-50 dark:bg-indigo-500/15 dark:border-indigo-500/30 p-2">
               <p className="text-[11px] text-muted-foreground">This month</p>
               <p className="font-bold" data-testid="sales-trend-current">{inr(cur.sales)}</p>
             </div>
-            <div className="rounded-lg bg-slate-50 p-2">
+            <div className="rounded-lg border bg-slate-50 dark:bg-slate-500/15 dark:border-slate-500/30 p-2">
               <p className="text-[11px] text-muted-foreground">Last month</p>
               <p className="font-bold">{inr(prev?.sales)}</p>
             </div>
-            <div className="rounded-lg bg-amber-50 p-2">
+            <div className="rounded-lg border bg-amber-50 dark:bg-amber-500/15 dark:border-amber-500/30 p-2">
               <p className="text-[11px] text-muted-foreground flex items-center gap-1"><Star className="w-3 h-3 text-amber-500" /> Best month</p>
               <p className="font-bold">{best && best.sales > 0 ? `${inr(best.sales)}` : "-"}</p>
               {best && best.sales > 0 && <p className="text-[11px] text-muted-foreground">{best.label}</p>}
             </div>
-            <div className="rounded-lg bg-emerald-50 p-2">
+            <div className="rounded-lg border bg-emerald-50 dark:bg-emerald-500/15 dark:border-emerald-500/30 p-2">
               <p className="text-[11px] text-muted-foreground">12-month total</p>
               <p className="font-bold">{inr(data.total)}</p>
               <p className="text-[11px] text-muted-foreground">{data.orders} orders</p>
@@ -105,20 +105,20 @@ export default function SalesTrendChart({ admin = false }) {
           ) : (
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={points} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" />
-                <XAxis dataKey="label" tick={{ fontSize: 11 }} interval="preserveStartEnd" />
-                <YAxis tickFormatter={short} tick={{ fontSize: 11 }} width={56} />
-                <Tooltip content={<Tip />} />
-                {avg > 0 && <ReferenceLine y={avg} stroke="#94a3b8" strokeDasharray="4 4"
-                  label={{ value: "average", position: "insideTopRight", fontSize: 10, fill: "#64748b" }} />}
-                <Line type="monotone" dataKey="sales" stroke="#4f46e5" strokeWidth={3}
-                  dot={{ r: 3, fill: "#4f46e5" }} activeDot={{ r: 6 }} />
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="hsl(var(--border))" />
+                <XAxis dataKey="label" tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }} stroke="hsl(var(--border))" interval="preserveStartEnd" />
+                <YAxis tickFormatter={short} tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }} stroke="hsl(var(--border))" width={56} />
+                <Tooltip content={<Tip />} cursor={{ stroke: "hsl(var(--muted-foreground))", strokeDasharray: "3 3" }} />
+                {avg > 0 && <ReferenceLine y={avg} stroke="hsl(var(--muted-foreground))" strokeOpacity={0.6} strokeDasharray="4 4"
+                  label={{ value: "average", position: "insideTopRight", fontSize: 10, fill: "hsl(var(--muted-foreground))" }} />}
+                <Line type="monotone" dataKey="sales" stroke="#818cf8" strokeWidth={3}
+                  dot={{ r: 3, fill: "#818cf8", strokeWidth: 0 }} activeDot={{ r: 6, fill: "#818cf8", stroke: "hsl(var(--card))", strokeWidth: 2 }} />
               </LineChart>
             </ResponsiveContainer>
           )}
         </div>
 
-        {note && <p className="text-sm font-medium text-indigo-700" data-testid="sales-trend-note">{note}</p>}
+        {note && <p className="text-sm font-medium text-indigo-700 dark:text-indigo-300" data-testid="sales-trend-note">{note}</p>}
       </CardContent>
     </Card>
   );
