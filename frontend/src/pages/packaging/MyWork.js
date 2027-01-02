@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import LeaveDatePicker, { emptyLeaveDates, leaveDatesPayload, leaveDatesProblem } from "@/components/LeaveDatePicker";
 import api from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -82,8 +83,7 @@ export default function MyWork() {
   const remarkRef = useRef("");
   useEffect(() => { remarkRef.current = remark; }, [remark]);
   const [mine, setMine] = useState(null);          // my-day / my-leave data after PIN
-  const [leaveFrom, setLeaveFrom] = useState("");
-  const [leaveTo, setLeaveTo] = useState("");
+  const [leaveDates, setLeaveDates] = useState(emptyLeaveDates);
   const [leaveReason, setLeaveReason] = useState("");
 
   useEffect(() => { api.get("/work/config").then(r => setSteps(r.data.steps)).catch(() => {}); }, []);
@@ -205,9 +205,9 @@ export default function MyWork() {
     run: async (pin) => {
       try {
         const who = await identify(pin);
-        await api.post("/work/leave/apply", { name: who.name, pin, start_date: leaveFrom, end_date: leaveTo || leaveFrom, reason: leaveReason });
+        await api.post("/work/leave/apply", { name: who.name, pin, ...leaveDatesPayload(leaveDates), reason: leaveReason });
         toast.success(`Leave request sent for ${who.name}`);
-        setLeaveFrom(""); setLeaveTo(""); setLeaveReason(""); goHome(); return true;
+        setLeaveDates(emptyLeaveDates); setLeaveReason(""); goHome(); return true;
       } catch (e) { return err(e, "Could not send"); }
     },
   });
@@ -403,19 +403,13 @@ export default function MyWork() {
       <div className="max-w-md mx-auto space-y-3 p-2">
         <Back />
         <h2 className="text-xl font-bold">Apply for leave</h2>
-        <div className="grid grid-cols-2 gap-3">
-          <div><label className="text-sm text-muted-foreground">From date</label>
-            <Input type="date" className="h-12 text-lg" value={leaveFrom} onChange={e => setLeaveFrom(e.target.value)} /></div>
-          <div><label className="text-sm text-muted-foreground">To date</label>
-            <Input type="date" className="h-12 text-lg" value={leaveTo} onChange={e => setLeaveTo(e.target.value)} /></div>
-        </div>
-        <p className="text-xs text-muted-foreground">One day only? Fill "From date" and leave "To date" empty.</p>
+        <LeaveDatePicker value={leaveDates} onChange={setLeaveDates} big />
         <label className="text-sm text-muted-foreground">Why do you need leave?</label>
         <textarea className="w-full border rounded-lg p-3 text-lg min-h-[100px] bg-background" value={leaveReason}
                   onChange={e => setLeaveReason(e.target.value)} placeholder="Example: not well, family function" />
         <div className="grid grid-cols-2 gap-3">
           <MicButton setter={setLeaveReason} className="h-14 text-lg" />
-          <Button className="h-14 text-lg" onClick={sendLeave} disabled={!leaveFrom || leaveReason.trim().length < 5}>Send to admin</Button>
+          <Button className="h-14 text-lg" onClick={sendLeave} disabled={!!leaveDatesProblem(leaveDates) || leaveReason.trim().length < 2}>Send to admin</Button>
         </div>
         <Button variant="outline" className="w-full" onClick={() => askMe("leave")}>See my leave requests</Button>
         {pinDialog}

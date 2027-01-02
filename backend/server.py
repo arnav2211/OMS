@@ -4812,45 +4812,77 @@ def _valid_day(s: str) -> bool:
         return False
 
 
-async def _crm_apply_leave(crm_user: dict, start_date: str, end_date: str, reason: str) -> dict:
-    """Same document, activity log and admin alert the CRM's own /leaves/apply
-    writes, so the request shows up in the CRM exactly like one made there."""
+def _leave_ranges(start_date: str, end_date: str, dates: Optional[list]) -> list:
+    """[(start, end), ...] from either a from/to range or a list of separate
+    days (consecutive days are joined into one range)."""
+    if dates:
+        days = sorted({(d or "").strip() for d in dates if (d or "").strip()})
+        if not days or not all(_valid_day(d) for d in days):
+            raise HTTPException(status_code=400, detail="Pick the dates")
+        if len(days) > 60:
+            raise HTTPException(status_code=400, detail="Too many dates")
+        out = []
+        for d in days:
+            if out and (datetime.strptime(d, "%Y-%m-%d") - datetime.strptime(out[-1][1], "%Y-%m-%d")).days == 1:
+                out[-1][1] = d
+            else:
+                out.append([d, d])
+        return [tuple(r) for r in out]
+    end_date = end_date or start_date
     if not _valid_day(start_date) or not _valid_day(end_date):
         raise HTTPException(status_code=400, detail="Pick the dates")
     if start_date > end_date:
         raise HTTPException(status_code=400, detail="Start date cannot be after end date")
+    return [(start_date, end_date)]
+
+
+def _fmt_leave_ranges(ranges: list) -> str:
+    return ", ".join(a if a == b else f"{a} \u2192 {b}" for a, b in ranges)
+
+
+async def _crm_apply_leave(crm_user: dict, start_date: str, end_date: str, reason: str,
+                           dates: Optional[list] = None) -> list:
+    """Same document, activity log and admin alert the CRM's own /leaves/apply
+    writes, so the request shows up in the CRM exactly like one made there.
+    Separate (non-continuous) days become one leave document per run of days."""
+    ranges = _leave_ranges(start_date, end_date, dates)
     reason = (reason or "").strip()
-    if len(reason) < 5:
-        raise HTTPException(status_code=400, detail="Please give a proper reason for the leave")
+    if len(reason) < 2:
+        raise HTTPException(status_code=400, detail="Please write the reason for the leave")
     if not crm_user.get("active", True):
         raise HTTPException(status_code=400, detail="Your CRM user is inactive - ask admin")
-    overlap = await crm_db.leaves.find_one({
-        "user_id": crm_user["id"], "cancelled": {"$ne": True}, "status": {"$ne": "rejected"},
-        "start_date": {"$lte": end_date}, "end_date": {"$gte": start_date}}, {"_id": 0, "id": 1})
-    if overlap:
-        raise HTTPException(status_code=409, detail="You already have a leave request on these dates")
+    for a, b in ranges:
+        overlap = await crm_db.leaves.find_one({
+            "user_id": crm_user["id"], "cancelled": {"$ne": True}, "status": {"$ne": "rejected"},
+            "start_date": {"$lte": b}, "end_date": {"$gte": a}}, {"_id": 0, "id": 1})
+        if overlap:
+            raise HTTPException(status_code=409, detail=f"You already have a leave request on {a if a == b else a + ' to ' + b}")
     now = datetime.now(timezone.utc).isoformat()
-    leave = {"id": str(uuid.uuid4()), "user_id": crm_user["id"],
-             "start_date": start_date, "end_date": end_date, "reason": reason,
-             "status": "pending", "cancelled": False, "created_at": now,
-             "created_by": crm_user["id"], "source": "oms"}
-    await crm_db.leaves.insert_one(dict(leave))
-    await crm_db.activity_logs.insert_one({"id": str(uuid.uuid4()), "actor_id": crm_user["id"],
-                                           "action": "leave_applied", "lead_id": None,
-                                           "meta": {"start_date": start_date, "end_date": end_date, "source": "oms"},
-                                           "at": now})
+    leaves = []
+    for a, b in ranges:
+        leave = {"id": str(uuid.uuid4()), "user_id": crm_user["id"],
+                 "start_date": a, "end_date": b, "reason": reason,
+                 "status": "pending", "cancelled": False, "created_at": now,
+                 "created_by": crm_user["id"], "source": "oms"}
+        await crm_db.leaves.insert_one(dict(leave))
+        await crm_db.activity_logs.insert_one({"id": str(uuid.uuid4()), "actor_id": crm_user["id"],
+                                               "action": "leave_applied", "lead_id": None,
+                                               "meta": {"start_date": a, "end_date": b, "source": "oms"},
+                                               "at": now})
+        leaves.append(leave)
+    leave = leaves[0]
     admin_ids = [a["id"] for a in await crm_db.users.find({"role": "admin", "active": True},
                                                           {"_id": 0, "id": 1}).to_list(50)]
     if admin_ids:
         await crm_db.admin_alerts.insert_one({
             "id": str(uuid.uuid4()),
             "title": f"Leave request: {crm_user['name']}",
-            "message": f"{crm_user['name']} applied for leave {start_date} \u2192 {end_date} (from OMS). Reason: {reason}",
+            "message": f"{crm_user['name']} applied for leave {_fmt_leave_ranges(ranges)} (from OMS). Reason: {reason}",
             "sent_by": "System", "sent_by_id": None, "order_id": "", "customer_name": "",
             "recipient_ids": admin_ids, "recipient_roles": [], "acknowledgements": {},
             "created_at": now, "meta": {"type": "leave_request", "dedup_key": f"leave_request:{leave['id']}"},
         })
-    return leave
+    return leaves
 
 
 async def _crm_my_leaves(crm_user_id: str) -> list:
@@ -4864,15 +4896,17 @@ async def _crm_my_leaves(crm_user_id: str) -> list:
 class WorkLeaveRequest(BaseModel):
     name: str
     pin: str
-    start_date: str
-    end_date: str
+    start_date: Optional[str] = ""
+    end_date: Optional[str] = ""
     reason: str
+    dates: Optional[List[str]] = None     # separate days instead of a from/to range
 
 
 class LeaveApplyRequest(BaseModel):
-    start_date: str
-    end_date: str
+    start_date: Optional[str] = ""
+    end_date: Optional[str] = ""
     reason: str
+    dates: Optional[List[str]] = None
 
 
 class CrmMapRequest(BaseModel):
@@ -4928,8 +4962,8 @@ async def work_leave_apply(req: WorkLeaveRequest, user=Depends(get_current_user)
     crm_user = await _crm_user((await _crm_map_for_staff()).get(name))
     if not crm_user:
         raise HTTPException(status_code=400, detail="Your name is not linked to the CRM yet. Ask admin.")
-    leave = await _crm_apply_leave(crm_user, req.start_date, req.end_date, req.reason)
-    return {"ok": True, "leave": leave}
+    leaves = await _crm_apply_leave(crm_user, req.start_date, req.end_date, req.reason, req.dates)
+    return {"ok": True, "leave": leaves[0], "leaves": leaves}
 
 
 @api_router.get("/work/leave/my")
@@ -4951,8 +4985,8 @@ async def leave_apply(req: LeaveApplyRequest, user=Depends(get_current_user)):
     crm_user = await _crm_user_for_oms_user(user)
     if not crm_user:
         raise HTTPException(status_code=400, detail="Your login is not linked to a CRM user. Ask admin.")
-    leave = await _crm_apply_leave(crm_user, req.start_date, req.end_date, req.reason)
-    return {"ok": True, "leave": leave}
+    leaves = await _crm_apply_leave(crm_user, req.start_date, req.end_date, req.reason, req.dates)
+    return {"ok": True, "leave": leaves[0], "leaves": leaves}
 
 
 @api_router.get("/leave/my")

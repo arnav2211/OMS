@@ -7,15 +7,16 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { CalendarDays, Loader2 } from "lucide-react";
+import LeaveDatePicker, { emptyLeaveDates, leaveDatesPayload, leaveDatesProblem } from "@/components/LeaveDatePicker";
 
 // Leave requests for OMS logins that are linked to a CRM user (accounts,
 // telecallers). The request is written into the CRM, so admin approves it
 // there like any other.
 const fmtTime = (t) => t ? String(t).slice(11, 16) : "";
 const StatusBadge = ({ status }) => {
-  if (status === "pending") return <Badge className="bg-amber-100 text-amber-800">Pending</Badge>;
-  if (status === "rejected") return <Badge className="bg-red-100 text-red-800">Rejected</Badge>;
-  return <Badge className="bg-emerald-100 text-emerald-800">Approved</Badge>;
+  if (status === "pending") return <Badge className="bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">Pending</Badge>;
+  if (status === "rejected") return <Badge className="bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300">Rejected</Badge>;
+  return <Badge className="bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300">Approved</Badge>;
 };
 
 export function AttendanceLine({ att }) {
@@ -32,8 +33,7 @@ export function AttendanceLine({ att }) {
 export default function MyLeave() {
   const { user } = useAuth();
   const [data, setData] = useState(null);
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
+  const [dates, setDates] = useState(emptyLeaveDates);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -46,13 +46,15 @@ export default function MyLeave() {
   const apply = async () => {
     setBusy(true);
     try {
-      await api.post("/leave/apply", { start_date: from, end_date: to || from, reason });
+      await api.post("/leave/apply", { ...leaveDatesPayload(dates), reason });
       toast.success("Leave request sent to admin");
-      setFrom(""); setTo(""); setReason("");
+      setDates(emptyLeaveDates); setReason("");
       load();
     } catch (e) { toast.error(e.response?.data?.detail || "Could not apply", { duration: 8000 }); }
     finally { setBusy(false); }
   };
+
+  const problem = leaveDatesProblem(dates) || (reason.trim().length < 2 ? "Write the reason" : "");
 
   return (
     <div className="max-w-2xl space-y-4" data-testid="my-leave">
@@ -68,16 +70,14 @@ export default function MyLeave() {
         <Card>
           <CardHeader className="pb-2"><CardTitle className="text-base">Apply for leave</CardTitle></CardHeader>
           <CardContent className="space-y-3">
-            <div className="grid grid-cols-2 gap-3">
-              <div><label className="text-xs text-muted-foreground">From</label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} /></div>
-              <div><label className="text-xs text-muted-foreground">To</label><Input type="date" value={to} onChange={e => setTo(e.target.value)} placeholder="Same day" /></div>
-            </div>
+            <LeaveDatePicker value={dates} onChange={setDates} />
             <div>
               <label className="text-xs text-muted-foreground">Reason (required)</label>
-              <textarea className="w-full border rounded-lg p-2 min-h-[90px] bg-background" value={reason}
+              <textarea className="w-full border rounded-lg p-2 min-h-[90px] bg-background" value={reason} data-testid="leave-reason"
                         onChange={e => setReason(e.target.value)} placeholder="Why do you need leave?" />
             </div>
-            <Button onClick={apply} disabled={busy || !from || reason.trim().length < 5}>
+            {problem && <p className="text-xs text-amber-600 dark:text-amber-400" data-testid="leave-problem">{problem}</p>}
+            <Button onClick={apply} disabled={busy || !!problem} data-testid="leave-send">
               {busy ? <Loader2 className="w-4 h-4 animate-spin mr-1" /> : null} Send request
             </Button>
             <p className="text-xs text-muted-foreground">Goes to admin in the CRM as pending. You will see the decision here.</p>
